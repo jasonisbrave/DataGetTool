@@ -100,14 +100,16 @@ def _run_header(args: argparse.Namespace) -> dict:
         instances=instances,
     )
     result["server_requested"] = server
-    if args.script_out and result["files"]:
-        target = Path(args.script_out).expanduser().resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
+    if result["files"]:
         script = core.build_restore_script(
             args.path, result["files"], result["header"][0], args.db_name, args.data_dir, args.log_dir
         )
-        target.write_text(script, encoding="utf-8-sig")
-        result["script"] = str(target)
+        result["script_text"] = script
+        if args.script_out:
+            target = Path(args.script_out).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(script, encoding="utf-8-sig")
+            result["script"] = str(target)
     return result
 
 

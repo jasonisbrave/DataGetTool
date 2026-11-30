@@ -259,8 +259,12 @@ def test_header_success_and_cli_script(tmp_path, fake_instances, fake_pyodbc, ca
     assert payload["summary"]["backup_start"] == "2026-11-22 18:00:04"
     assert payload["header"][0]["Size"] == 129526784.0
     assert [f["LogicalName"] for f in payload["files"]] == ["DB_RY25", "DB_RY25_log"]
+    assert "RESTORE DATABASE [DB_RY25]" in payload["script_text"]  # 不落盘也返回脚本，供工具箱直接展示
     assert "RESTORE DATABASE [DB_RY25]" in script_out.read_text(encoding="utf-8-sig")
     assert "D:\\MSSQL\\DB_RY25.mdf" in script_out.read_text(encoding="utf-8-sig")
+    rc = cli_main(["header", "--path", str(p), "--server", ".\\MSSQLSERVER22", "--no-files"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["files"] == [] and "script_text" not in payload
 
 
 def test_header_translates_3241(tmp_path, fake_instances, fake_pyodbc):
