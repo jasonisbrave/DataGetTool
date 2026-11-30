@@ -1,31 +1,47 @@
-"""Native DataGetTool operations used by the toolbox UI.
+"""Native DataGetTool operations shared by the desktop GUI, the JSON CLI and the toolbox.
 
-Ported from DataGetTool v0.0.4beta so the desktop shell can run the same
-operations without launching its tkinter window.
+All business logic lives here; ``DataGetTool.py`` (tkinter) and ``datagettool_cli.py`` are
+thin front-ends so the same code is never duplicated across builds.
 """
 from __future__ import annotations
 
 import codecs
+import collections
+import datetime as _dt
+import decimal
 import gzip
+import json
+import ntpath
 import os
 import re
 import shutil
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-EXIT_CODES = {"INVALID_INPUT": 2, "INTERNAL": 5, "DSH_UNAVAILABLE": 7}
+EXIT_CODES = {"INVALID_INPUT": 2, "INTERNAL": 5, "SQL_ERROR": 6, "DSH_UNAVAILABLE": 7}
 
 
 class ToolError(Exception):
-    def __init__(self, code: str, message: str, exit_code: int | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        exit_code: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.exit_code = exit_code
+        self.extra = extra or {}
+
 
 VERSION_MAP = {
     406: "SQL Server 6.0",
@@ -41,6 +57,7 @@ VERSION_MAP = {
     706: "SQL Server 2012",
     782: "SQL Server 2014",
     852: "SQL Server 2016",
+    854: "SQL Server 2016 SP1+",
     868: "SQL Server 2017",
     869: "SQL Server 2017",
     895: "SQL Server 2019 CTP 2.0",
@@ -56,6 +73,56 @@ TAPE_MAGIC = b"TAPE"
 MSCI_MAGIC = b"MSCI"
 OFFSET_AFTER_MSCI = 168
 
+# ─── 备份文件格式 ───────────────────────────────────────────────────────────────
+# 普通未压缩备份是 MTF（Microsoft Tape Format），文件头为 TAPE。
+# SQL Server 2022 起用 WITH COMPRESSION / WITH ENCRYPTION 生成的备份改用 MSSQLBAK 头，
+# 备份头与数据都在压缩/加密块内，只有 2022 (16.x) 及以上实例能读取；
+# 更低版本实例读取时报 Msg 3241「媒体簇格式不正确」（ODBC 层显示 SQLSTATE 37000）。
+FORMAT_MTF = "MTF"
+FORMAT_MSSQLBAK = "MSSQLBAK"
+FORMAT_UNKNOWN = "unknown"
+MSSQLBAK_MAGIC = b"MSSQLBAK"
+MSSQLBAK_HEADER_SIZE = 512
+MSSQLBAK_FLAG_COMPRESSED = 0x1  # 观察到的标志位；其余位含义未证实，只原样展示
+MSSQLBAK_MIN_SERVER_MAJOR = 16
+
+SQL_MAJOR_PRODUCT = {
+    8: "SQL Server 2000",
+    9: "SQL Server 2005",
+    10: "SQL Server 2008",
+    11: "SQL Server 2012",
+    12: "SQL Server 2014",
+    13: "SQL Server 2016",
+    14: "SQL Server 2017",
+    15: "SQL Server 2019",
+    16: "SQL Server 2022",
+    17: "SQL Server 2025",
+}
+# 数据库内部版本号 → 能还原它的最低实例主版本（SQL Server 不支持降级还原）
+VERSION_CODE_MIN_MAJOR = {
+    406: 8, 408: 8, 515: 8, 539: 8,
+    611: 9, 612: 9, 655: 9,
+    660: 10, 661: 10,
+    684: 11, 706: 11,
+    782: 12,
+    852: 13, 854: 13, 868: 13, 869: 13,
+    895: 15, 896: 15, 897: 15, 902: 15, 904: 15,
+    950: 16, 957: 16,
+    997: 17,
+}
+BACKUP_TYPES = {1: "Database", 2: "Transaction Log", 5: "Differential Database", 12: "Differential File", 13: "Differential Partial"}
+
+# 文件不是 SQL Server 备份时，常见其它文件头的识别与提示
+OTHER_SIGNATURES = (
+    (b"\x1f\x8b", "gzip", "文件实为 gzip 压缩包：改名为 .ba_ 用本工具解压，或手动解压后再处理。"),
+    (b"7z\xbc\xaf\x27\x1c", "7z", "文件实为 7z 压缩包：解压后再处理。"),
+    (b"PK\x03\x04", "zip", "文件实为 zip 压缩包：解压后再处理。"),
+    (b"Rar!\x1a\x07", "RAR", "文件实为 RAR 压缩包：解压后再处理。"),
+    (b"SQLite format 3\x00", "SQLite", "文件是 SQLite 数据库文件，不是 SQL Server 备份。"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "OLE（Access/Office）", "文件是 Access 数据库或 Office 文档，不是 SQL Server 备份。"),
+    (b"%PDF", "PDF", "文件是 PDF 文档，不是 SQL Server 备份。"),
+)
+
 
 def _require_file(value: str, label: str = "文件") -> Path:
     path = Path(value).expanduser().resolve()
@@ -64,22 +131,40 @@ def _require_file(value: str, label: str = "文件") -> Path:
     return path
 
 
+def product_name(major: int | None, minor: int = 0) -> str:
+    if major is None:
+        return "未知版本"
+    if major == 10 and minor >= 50:
+        return "SQL Server 2008 R2"
+    return SQL_MAJOR_PRODUCT.get(major, f"SQL Server ({major}.x)")
+
+
+def min_server_major_for(version_code: int | None) -> int | None:
+    if version_code is None:
+        return None
+    return VERSION_CODE_MIN_MAJOR.get(version_code)
+
+
 def get_sql_version(path: Path) -> tuple[str | None, int | None]:
     try:
         with path.open("rb") as f:
             if f.read(4) != TAPE_MAGIC:
                 return None, None
             buffer = b""
+            base = f.tell()  # buffer[0] 在文件中的绝对偏移（已越过 TAPE 魔数）
             while True:
                 chunk = f.read(65536)
                 if not chunk:
                     return None, None
-                buffer = (buffer + chunk)[-65540:]
+                buffer += chunk
                 idx = buffer.find(MSCI_MAGIC)
                 if idx != -1:
-                    position = f.tell() - len(chunk) + idx + len(MSCI_MAGIC)
+                    position = base + idx + len(MSCI_MAGIC)
                     f.seek(position + OFFSET_AFTER_MSCI)
                     break
+                keep = len(MSCI_MAGIC) - 1
+                base += len(buffer) - keep
+                buffer = buffer[-keep:]
             raw = f.read(2)
             if len(raw) < 2:
                 return None, None
@@ -89,40 +174,654 @@ def get_sql_version(path: Path) -> tuple[str | None, int | None]:
         return None, None
 
 
-def detect_backup_type(path: Path) -> str:
+def read_backup_signature(path: Path) -> dict[str, Any]:
+    """读取文件头判断备份格式。永不抛异常，读不到一律按 unknown 处理。"""
     try:
         with path.open("rb") as f:
-            first = f.read(8)
-            if first.startswith(b"MSSQLBAK"):
-                return "压缩备份 (Compressed)"
+            head = f.read(MSSQLBAK_HEADER_SIZE)
+    except Exception:  # noqa: BLE001
+        return {"format": FORMAT_UNKNOWN}
+    if head.startswith(MSSQLBAK_MAGIC):
+        header_version, flags = struct.unpack_from("<II", head, 8)
+        return {
+            "format": FORMAT_MSSQLBAK,
+            "header_version": header_version,
+            "flags": flags,
+            "compressed": bool(flags & MSSQLBAK_FLAG_COMPRESSED),
+        }
+    if head.startswith(TAPE_MAGIC):
+        return {"format": FORMAT_MTF}
+    for magic, label, hint in OTHER_SIGNATURES:
+        if head.startswith(magic):
+            return {"format": FORMAT_UNKNOWN, "signature": {"label": label, "hint": hint}}
+    return {"format": FORMAT_UNKNOWN}
+
+
+def estimate_encryption(path: Path, sample_size: int = 65536, min_size: int = 4 * 1024 * 1024) -> dict[str, Any]:
+    """粗略判断 MSSQLBAK 备份是否疑似加密。
+
+    加密后的字节在统计上均匀随机（256 个取值的卡方统计量落在自由度 255 附近），
+    压缩数据则明显偏态。只作提示，是否加密最终以实例查到的备份头（KeyAlgorithm /
+    EncryptorType）为准。样本不足或读取失败时 suspected=False。
+    """
+    try:
+        size = path.stat().st_size
+        if size < min_size:
+            return {"checked": False, "suspected": False, "reason": "文件太小，未做统计判断"}
+        chi_values: list[float] = []
+        with path.open("rb") as f:
+            for ratio in (1, 2, 3, 4):
+                f.seek(min(size * ratio // 5, size - sample_size))
+                block = f.read(sample_size)
+                expected = len(block) / 256
+                counts = collections.Counter(block)
+                chi = sum((count - expected) ** 2 / expected for count in counts.values())
+                chi += (256 - len(counts)) * expected
+                chi_values.append(round(chi, 1))
+        suspected = bool(chi_values) and all(value < 350 for value in chi_values)
+        return {"checked": True, "suspected": suspected, "chi2": chi_values}
+    except Exception:  # noqa: BLE001
+        return {"checked": False, "suspected": False, "reason": "读取失败"}
+
+
+def detect_backup_type(path: Path) -> str:
+    try:
+        sig = read_backup_signature(path)
+        if sig["format"] == FORMAT_MSSQLBAK:
+            return f"压缩备份 (Compressed, MSSQLBAK v{sig.get('header_version')})"
+        if sig["format"] != FORMAT_MTF:
+            return "未知类型"
+        with path.open("rb") as f:
             f.seek(3750)
             ch = f.read(1)
-            return {
-                b"D": "完整备份 (Full)",
-                b"L": "事务日志备份 (Log)",
-                b"I": "差异备份 (Differential)",
-            }.get(ch, "未知类型")
+        return {
+            b"D": "完整备份 (Full)",
+            b"L": "事务日志备份 (Log)",
+            b"I": "差异备份 (Differential)",
+        }.get(ch, "未知类型")
     except Exception:  # noqa: BLE001
         return "未知类型"
 
 
-def inspect_bak(value: str) -> dict[str, Any]:
-    path = _require_file(value, "BAK 文件")
-    version, code = get_sql_version(path)
+# ─── 本机 SQL Server 实例 ───────────────────────────────────────────────────────
+
+_SQL_INSTANCE_KEY = r"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
+_SERVICE_STATE_NAMES = {
+    "1": "STOPPED",
+    "2": "START_PENDING",
+    "3": "STOP_PENDING",
+    "4": "RUNNING",
+    "5": "CONTINUE_PENDING",
+    "6": "PAUSE_PENDING",
+    "7": "PAUSED",
+}
+
+
+def _service_state(service: str) -> str | None:
+    if os.name != "nt":
+        return None
+    try:
+        completed = subprocess.run(
+            ["sc", "query", service],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"STATE\s*:\s*(\d+)\s*([A-Z_]+)?", completed.stdout or "")
+    if not match:
+        return None
+    return match.group(2) or _SERVICE_STATE_NAMES.get(match.group(1), "UNKNOWN")
+
+
+def list_local_sql_instances() -> list[dict[str, Any]]:
+    """从注册表列出本机 SQL Server 实例（名称、版本、服务状态）。
+
+    仅 Windows 有效，其它平台或读取失败时返回空列表。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    found: dict[str, dict[str, Any]] = {}
+    for view in (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0)):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SQL_INSTANCE_KEY, 0, winreg.KEY_READ | view) as key:
+                pairs = [winreg.EnumValue(key, i) for i in range(winreg.QueryInfoKey(key)[1])]
+        except OSError:
+            continue
+        for name, instance_id, _kind in pairs:
+            if not isinstance(instance_id, str) or name in found:
+                continue
+            version = None
+            try:
+                sub_key = rf"SOFTWARE\Microsoft\Microsoft SQL Server\{instance_id}\Setup"
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub_key, 0, winreg.KEY_READ | view) as sub:
+                    version = winreg.QueryValueEx(sub, "Version")[0]
+            except OSError:
+                pass
+            found[name] = {"instance_id": instance_id, "version": version}
+    host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "localhost"
+    result: list[dict[str, Any]] = []
+    for name in sorted(found, key=str.lower):
+        item = found[name]
+        major = minor = None
+        parts = re.match(r"(\d+)(?:\.(\d+))?", item["version"] or "")
+        if parts:
+            major, minor = int(parts.group(1)), int(parts.group(2) or 0)
+        is_default = name.upper() == "MSSQLSERVER"
+        service = "MSSQLSERVER" if is_default else f"MSSQL${name}"
+        result.append(
+            {
+                "name": name,
+                "server": "." if is_default else f".\\{name}",
+                "full_server": host if is_default else f"{host}\\{name}",
+                "service": service,
+                "instance_id": item["instance_id"],
+                "version": item["version"],
+                "major": major,
+                "minor": minor,
+                "product": product_name(major, minor) if major is not None else None,
+                "state": _service_state(service),
+            }
+        )
+    return result
+
+
+def _instance_can_read(inst: dict[str, Any], min_major: int | None) -> bool:
+    if min_major is None:
+        return True
+    return (inst.get("major") or 0) >= min_major
+
+
+# ─── .bak 诊断 ──────────────────────────────────────────────────────────────────
+
+def tsql_string_literal(value: Any) -> str:
+    return "N'" + str(value).replace("'", "''") + "'"
+
+
+def build_sql_commands(path: Path, compatible: list[str] | None = None) -> dict[str, str]:
+    """生成可直接在 SSMS 中执行的 RESTORE 语句；路径按 SQL Server 服务端解析。"""
+    disk = f"DISK = {tsql_string_literal(path)}"
+    connect = f"-- 在 SSMS 中连接 {compatible[0]}（或其它兼容实例）后执行：" if compatible else "-- 在 SSMS 中连接兼容的 SQL Server 实例后执行："
     return {
-        "ok": True,
-        "action": "inspect",
+        "connect_hint": connect,
+        "headeronly": f"RESTORE HEADERONLY FROM {disk};",
+        "filelistonly": f"RESTORE FILELISTONLY FROM {disk};",
+        "restore_template": (
+            "-- 还原为临时库：把 <数据文件LogicalName> 换成 FILELISTONLY 的 LogicalName，路径为 SQL Server 服务端路径\n"
+            f"RESTORE DATABASE [<数据库名>]\nFROM {disk}\n"
+            "WITH MOVE N'<数据文件LogicalName>' TO N'<目录>\\<数据库名>.mdf',\n"
+            "     MOVE N'<日志LogicalName>'     TO N'<目录>\\<数据库名>_log.ldf',\n"
+            "     REPLACE, STATS = 10;"
+        ),
+    }
+
+
+def build_bak_hints(
+    path: Path,
+    sig: dict[str, Any],
+    version: str | None,
+    code: int | None,
+    min_major: int | None,
+    instances: list[dict[str, Any]],
+    suspect_encrypted: bool | None = None,
+) -> list[str]:
+    """根据文件头、版本和本机实例生成给操作者看的说明（每条一行）。"""
+    lines: list[str] = []
+    fmt = sig.get("format")
+    if fmt == FORMAT_MSSQLBAK:
+        lines.append(
+            f"文件格式：MSSQLBAK（头版本 {sig.get('header_version')}，标志位 {sig.get('flags')}）"
+            "—— SQL Server 2022 及以上版本用 WITH COMPRESSION / WITH ENCRYPTION 生成的备份，"
+            "版本号在压缩块内，无法直接读取。"
+        )
+        if suspect_encrypted:
+            lines.append(
+                "数据分布接近均匀随机，疑似加密备份：还原需要源服务器上加密所用的证书（含私钥）或非对称密钥，"
+                "否则无法还原（可通过实例查询备份头确认）。"
+            )
+        lines.append(
+            "兼容性：只有 SQL Server 2022 (16.x) 及以上实例能读取。2019 及以下实例会报 Msg 3241「媒体簇格式不正确」，"
+            "经 ODBC 的第三方采集工具（如鼎信诺）则显示为 SQLSTATE = 37000 —— 这不是文件损坏，而是实例版本过低。"
+        )
+    elif fmt == FORMAT_MTF:
+        if code is not None:
+            lines.append(f"兼容性：数据库内部版本 {code} 对应 {version}，只能还原到 {version} 或更高版本的实例（SQL Server 不支持降级还原）。")
+        else:
+            lines.append("未能读取数据库内部版本号：可能不是有效的 SQL Server 备份，或文件不完整。")
+    else:
+        det = sig.get("signature")
+        if det:
+            lines.append(f"文件不是 SQL Server 备份（TAPE / MSSQLBAK）格式；检测到 {det['label']} 文件头。{det['hint']}")
+        else:
+            lines.append("文件头既不是 TAPE 也不是 MSSQLBAK：不是 SQL Server 原生备份（可能是第三方备份工具格式或已损坏）。")
+    if min_major is not None:
+        need = product_name(min_major)
+        upgrade_hint = "可安装 SQL Server 2022 Express（免费，单库上限 10GB）后还原。" if min_major >= 16 else "请安装相应版本的 SQL Server 实例。"
+        if not instances:
+            lines.append(f"本机未发现已安装的 SQL Server 实例。{upgrade_hint}")
+        else:
+            lines.append(f"本机 SQL Server 实例（需 {need} 及以上）：")
+            for inst in instances:
+                ok = _instance_can_read(inst, min_major)
+                detail = f"{inst.get('product')} ({inst.get('version')})" if inst.get("version") else "版本未知"
+                lines.append(
+                    f"  {'✓' if ok else '✗'} {inst.get('server'):<22} {detail}  [{inst.get('state') or '状态未知'}]"
+                    f"{'' if ok else ' —— 版本过低'}"
+                )
+            if not any(_instance_can_read(i, min_major) for i in instances):
+                lines.append(f"本机没有能读取该备份的实例。{upgrade_hint}")
+        for inst in instances:
+            if _instance_can_read(inst, min_major) and inst.get("state") not in (None, "RUNNING"):
+                lines.append(f"实例 {inst.get('server')} 当前未启动（{inst['state']}）：可执行 net start \"{inst.get('service')}\"。")
+    lines.append("提示：备份文件路径按 SQL Server 服务端解析，SQL Server 服务账户需对该文件有读取权限。")
+    return lines
+
+
+def describe_bak(value: str, instances: list[dict[str, Any]] | None = None, probe_instances: bool = True) -> dict[str, Any]:
+    """诊断一个 .bak：格式、版本、备份类型、兼容的实例、提示与可直接执行的 SQL。"""
+    path = _require_file(value, "BAK 文件")
+    sig = read_backup_signature(path)
+    version, code = get_sql_version(path)
+    encryption: dict[str, Any] | None = None
+    if sig["format"] == FORMAT_MSSQLBAK:
+        min_major = MSSQLBAK_MIN_SERVER_MAJOR
+        encryption = estimate_encryption(path)
+    else:
+        min_major = min_server_major_for(code)
+    if instances is None:
+        instances = list_local_sql_instances() if probe_instances else []
+    for inst in instances:
+        inst["compatible"] = _instance_can_read(inst, min_major)
+    compatible = [inst["server"] for inst in instances if inst["compatible"]]
+    hints = build_bak_hints(path, sig, version, code, min_major, instances, encryption["suspected"] if encryption else None)
+    commands = build_sql_commands(path, compatible)
+    return {
         "path": str(path),
+        "format": sig["format"],
+        "header": {k: v for k, v in sig.items() if k != "format"},
         "version": version,
         "version_code": code,
         "backup_type": detect_backup_type(path),
-        "logs": [
-            f"文件：{path.name}",
-            f"SQL Server 版本：{version or '未识别'}（内部版本号：{code or '—'}）",
-            f"备份类型：{detect_backup_type(path)}",
-        ],
+        "encryption_check": encryption,
+        "min_server_major": min_major,
+        "min_server_product": product_name(min_major) if min_major is not None else None,
+        "local_instances": instances,
+        "compatible_instances": compatible,
+        "hints": hints,
+        "sql_commands": commands,
     }
 
+
+def inspect_bak(value: str) -> dict[str, Any]:
+    info = describe_bak(value)
+    backup_type = info["backup_type"]
+    if (info.get("encryption_check") or {}).get("suspected"):
+        backup_type += "（数据分布疑似加密）"
+    logs = [
+        f"文件：{Path(info['path']).name}",
+        f"SQL Server 版本：{info['version'] or '未识别'}（内部版本号：{info['version_code'] or '—'}）",
+        f"备份类型：{backup_type}",
+        *info["hints"],
+    ]
+    return {"ok": True, "action": "inspect", **info, "logs": logs}
+
+
+# ─── 通过 SQL Server 实例读取备份头 ────────────────────────────────────────────
+
+DEFAULT_SQL_CONFIG = {"server": "", "auth": "windows", "user": ""}  # 密码永不保存
+ODBC_DRIVER_PREFERENCE = (
+    "ODBC Driver 17 for SQL Server",
+    "SQL Server Native Client 11.0",
+    "SQL Server Native Client 10.0",
+    "ODBC Driver 18 for SQL Server",
+    "SQL Server",
+)
+
+SQL_ERROR_HINTS = {
+    18456: "登录失败（账号或密码错误，或该账户未被授权登录此实例）：请改用 sa 或其它 sysadmin 账号；"
+           "Windows 账户未授权时可改用 SQL Server 登录。",
+    18452: "登录失败：该实例只接受 SQL Server 账号登录，请改用 sa 或其它 SQL Server 账号。",
+    3201: "无法打开备份设备：DISK 路径按 SQL Server 服务端解析——请确认实例所在机器上存在该文件，"
+          "且 SQL Server 服务账户有读取权限（操作系统错误 3=路径不存在，5=拒绝访问）。",
+    3241: "媒体簇格式不正确：当前实例不认识该文件格式。若文件头为 MSSQLBAK，说明是 SQL Server 2022+ 的压缩/加密备份，"
+          "请改用 2022 及以上实例；否则可能是文件未下载完整、已损坏或并非 SQL Server 备份。",
+    3275: "该媒体集由多个文件组成（条带备份）：需要提供同一媒体集的全部 .bak 文件。",
+    3169: "数据库由更高版本的 SQL Server 备份，当前实例版本过低，无法还原（SQL Server 不支持降级还原）。",
+    3154: "备份集中的数据库与服务器上已有的同名数据库不同：还原时需加 WITH REPLACE，或换一个数据库名。",
+    3101: "无法获得数据库的独占访问权：请关闭其它连接（SSMS 查询窗口、采集工具），"
+          "或先执行 ALTER DATABASE [库名] SET SINGLE_USER WITH ROLLBACK IMMEDIATE。",
+    3104: "无法获得数据库的独占访问权：请关闭其它连接后再还原。",
+    3013: "RESTORE 异常终止：请查看紧随其前的具体错误。",
+    3456: "无法重做事务日志记录：备份链不完整或文件已损坏。",
+}
+
+
+def explain_sql_error(text: Any) -> dict[str, Any]:
+    """把 ODBC / SQL Server 的原始报错翻译成 Msg 号、SQLSTATE 和可操作的提示。"""
+    text = str(text)
+    sqlstate = None
+    native = None
+    match = re.search(r"\(\s*'([0-9A-Z]{5})'\s*,", text)  # pyodbc: ('37000', "[37000] ... (3241) (SQLExecDirectW)")
+    if match:
+        sqlstate = match.group(1)
+    else:
+        match = re.search(r"\[([0-9A-Z]{5})\]\s*\[", text)
+        if match:
+            sqlstate = match.group(1)
+    for pattern in (r"\((\d{3,5})\)\s*\(SQL\w+\)", r"(?:Msg|消息)\s+(\d{3,5})", r"错误\s*(\d{3,5})", r"\((\d{3,5})\)"):
+        match = re.search(pattern, text, re.S)
+        if match:
+            native = int(match.group(1))
+            break
+    hint = SQL_ERROR_HINTS.get(native) if native else None
+    extra: dict[str, Any] = {}
+    if native == 3169:
+        versions = re.findall(r"running version\s+(\d+\.\d+\.\d+(?:\.\d+)?)", text)
+        if len(versions) < 2:
+            versions = re.findall(r"\b(\d{1,2}\.\d{2}\.\d{3,5}\.\d{1,2})\b", text)
+        if len(versions) >= 2:
+            extra["backup_server_version"] = versions[0]
+            extra["target_server_version"] = versions[1]
+            hint = (
+                f"{hint} 备份来自 {versions[0]}，当前实例为 {versions[1]}；"
+                "请把备份文件指向更高版本的实例后再试。"
+            )
+    if hint is None and sqlstate == "37000":
+        hint = "SQLSTATE 37000 是 ODBC 对「语法错误或访问冲突」类错误的统一编码，具体原因以 Msg 号为准。"
+    return {"native_code": native, "sqlstate": sqlstate, "hint": hint, **extra}
+
+
+def sql_config_path() -> Path:
+    """连接配置（不含密码）保存在 exe（或脚本）同目录。"""
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent
+    return base / "DataGetTool-sqlserver.json"
+
+
+def load_sql_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_SQL_CONFIG)
+    try:
+        saved = json.loads(sql_config_path().read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            cfg.update({k: v for k, v in saved.items() if k in DEFAULT_SQL_CONFIG})
+    except (OSError, ValueError):
+        pass
+    cfg.pop("password", None)
+    if cfg.get("auth") not in ("windows", "sql"):
+        cfg["auth"] = "windows"
+    return cfg
+
+
+def save_sql_config(cfg: dict[str, Any]) -> None:
+    data = {k: cfg.get(k, "") for k in DEFAULT_SQL_CONFIG}
+    sql_config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def pick_odbc_driver(available: list[str]) -> str | None:
+    for candidate in ODBC_DRIVER_PREFERENCE:
+        if candidate in available:
+            return candidate
+    return None
+
+
+def build_connection_string(driver: str, server: str, auth: str, user: str, password: str) -> str:
+    parts = [f"DRIVER={{{driver}}}", f"SERVER={server}"]
+    if driver.startswith("ODBC Driver 1"):  # 17/18：避免本机自签证书导致连接失败
+        parts += ["Encrypt=no", "TrustServerCertificate=yes"]
+    if auth == "sql":
+        parts += [f"UID={user}", f"PWD={password}"]
+    else:
+        parts.append("Trusted_Connection=yes")
+    return ";".join(parts) + ";"
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, _dt.datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, (_dt.date, _dt.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value) if value.is_finite() else str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex().upper()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return value
+
+
+def _fetch_rows(cursor: Any) -> list[dict[str, Any]]:
+    columns = [column[0] if isinstance(column, (tuple, list)) else column for column in (cursor.description or [])]
+    rows = [{k: _jsonable(v) for k, v in zip(columns, row)} for row in cursor.fetchall()]
+    while cursor.nextset():
+        try:
+            cursor.fetchall()
+        except Exception:  # noqa: BLE001
+            pass
+    return rows
+
+
+def summarize_header(row: dict[str, Any]) -> dict[str, Any]:
+    major, minor, build = row.get("SoftwareVersionMajor"), row.get("SoftwareVersionMinor"), row.get("SoftwareVersionBuild")
+    product = product_name(major, minor) if major is not None else None
+    db_version = row.get("DatabaseVersion")
+    return {
+        "database": row.get("DatabaseName"),
+        "backup_type": row.get("BackupTypeDescription") or BACKUP_TYPES.get(row.get("BackupType")),
+        "server": row.get("ServerName"),
+        "backup_start": row.get("BackupStartDate"),
+        "backup_finish": row.get("BackupFinishDate"),
+        "software": f"{product} ({major}.{minor}.{build})" if major is not None else None,
+        "database_version": db_version,
+        "database_version_name": VERSION_MAP.get(db_version) if db_version is not None else None,
+        "compressed": bool(row.get("Compressed")),
+        "encrypted": bool(row.get("KeyAlgorithm") or row.get("EncryptorType")),
+        "has_checksums": bool(row.get("HasBackupChecksums")),
+        "damaged": bool(row.get("IsDamaged")),
+        "position": row.get("Position"),
+    }
+
+
+def _server_info(cursor: Any) -> dict[str, Any]:
+    cursor.execute(
+        "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')), "
+        "CONVERT(varchar(100), SERVERPROPERTY('Edition')), "
+        "CONVERT(varchar(128), SERVERPROPERTY('ServerName'))"
+    )
+    row = cursor.fetchone()
+    version = row[0] if row else None
+    major = minor = None
+    parts = re.match(r"(\d+)(?:\.(\d+))?", version or "")
+    if parts:
+        major, minor = int(parts.group(1)), int(parts.group(2) or 0)
+    return {
+        "version": version,
+        "major": major,
+        "minor": minor,
+        "product": product_name(major, minor),
+        "edition": row[1] if row else None,
+        "server_name": row[2] if row else None,
+    }
+
+
+def query_backup_header(
+    value: str,
+    server: str = "",
+    auth: str = "windows",
+    user: str = "",
+    password: str = "",
+    timeout: int = 10,
+    driver: str | None = None,
+    include_files: bool = True,
+    instances: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """连接 SQL Server 实例执行 RESTORE HEADERONLY / FILELISTONLY。
+
+    先核对实例版本能否读取该备份（MSSQLBAK 需 2022+），版本过低直接给出明确原因，
+    不再让用户面对 Msg 3241。失败时抛出带中文提示的 ToolError。
+    """
+    path = _require_file(value, "BAK 文件")
+    sig = read_backup_signature(path)
+    need_major = MSSQLBAK_MIN_SERVER_MAJOR if sig["format"] == FORMAT_MSSQLBAK else min_server_major_for(get_sql_version(path)[1])
+    try:
+        import pyodbc
+    except ImportError as exc:
+        raise ToolError("PYODBC_MISSING", "缺少 pyodbc 模块：pip install pyodbc", exit_code=EXIT_CODES["DSH_UNAVAILABLE"]) from exc
+    driver = driver or pick_odbc_driver(pyodbc.drivers())
+    if not driver:
+        raise ToolError(
+            "NO_ODBC_DRIVER",
+            "未找到可用的 SQL Server ODBC 驱动，请安装「ODBC Driver 17/18 for SQL Server」。",
+            exit_code=EXIT_CODES["DSH_UNAVAILABLE"],
+        )
+    conn_str = build_connection_string(driver, server or ".", auth, user, password)
+    conn = None
+    try:
+        try:
+            conn = pyodbc.connect(conn_str, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            info = explain_sql_error(exc)
+            raise ToolError(
+                "SQL_CONNECT_FAILED",
+                f"无法连接 {server}：{info['hint'] or '连接失败，请检查实例名、端口与网络。'}",
+                exit_code=EXIT_CODES["SQL_ERROR"],
+                extra=info,
+            ) from exc
+        cursor = conn.cursor()
+        try:
+            server_info = _server_info(cursor)
+        except Exception as exc:  # noqa: BLE001
+            info = explain_sql_error(exc)
+            raise ToolError("SQL_CONNECT_FAILED", f"无法读取 {server} 的版本信息：{exc}", exit_code=EXIT_CODES["SQL_ERROR"], extra=info) from exc
+        if need_major and (server_info["major"] or 0) < need_major:
+            usable = [i["server"] for i in (instances or list_local_sql_instances()) if _instance_can_read(i, need_major)]
+            message = f"{server} 是 {server_info['product']}（{server_info['version']}），无法读取该备份：需要 {product_name(need_major)} 及以上实例。"
+            if usable:
+                message += "本机可用：" + "、".join(usable) + "。"
+            raise ToolError("SERVER_TOO_OLD", message, exit_code=EXIT_CODES["SQL_ERROR"])
+        cursor.execute("SET NOCOUNT ON")
+        disk = f"DISK = {tsql_string_literal(path)}"
+
+        def run(sql: str) -> list[dict[str, Any]]:
+            try:
+                cursor.execute(sql)
+            except Exception as exc:  # noqa: BLE001
+                info = explain_sql_error(exc)
+                label = " ".join(sql.split()[:2])
+                code_note = f"（Msg {info['native_code']}）" if info.get("native_code") else ""
+                raise ToolError(
+                    "SQL_ERROR",
+                    f"{label} 失败{code_note}：{info['hint'] or '请查看原始错误。'}\n原始错误：{exc}",
+                    exit_code=EXIT_CODES["SQL_ERROR"],
+                    extra=info,
+                ) from exc
+            return _fetch_rows(cursor)
+
+        header = run(f"RESTORE HEADERONLY FROM {disk}")
+        if not header:
+            raise ToolError("NO_BACKUPSET", "备份文件中没有可识别的备份集（文件可能不完整）。", exit_code=EXIT_CODES["SQL_ERROR"])
+        files = run(f"RESTORE FILELISTONLY FROM {disk}") if include_files else []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return {
+        "ok": True,
+        "action": "header",
+        "path": str(path),
+        "server": server_info,
+        "format": sig["format"],
+        "backup_count": len(header),
+        "summary": summarize_header(header[0]),
+        "header": header,
+        "files": files,
+    }
+
+
+def build_restore_script(
+    value: str,
+    files: list[dict[str, Any]],
+    header: dict[str, Any] | None = None,
+    db_name: str = "",
+    data_dir: str = "",
+    log_dir: str = "",
+    recovery: bool = True,
+) -> str:
+    """根据 FILELISTONLY 结果生成 RESTORE DATABASE ... WITH MOVE 脚本（路径为服务端路径）。"""
+    path = _require_file(value, "BAK 文件")
+    header = header or {}
+    if not files:
+        raise ToolError("INVALID_INPUT", "缺少文件列表，需要先执行 RESTORE FILELISTONLY。", exit_code=EXIT_CODES["INVALID_INPUT"])
+    name = db_name or header.get("DatabaseName") or path.stem
+    db = re.sub(r"[^\w\u4e00-\u9fff]+", "_", str(name)).strip("_") or "RestoredDB"
+    summary = summarize_header(header) if header else {}
+    moves: list[str] = []
+    used: set[str] = set()
+    for index, row in enumerate(files, 1):
+        physical = str(row.get("PhysicalName") or "").replace("/", "\\")
+        file_name = ntpath.basename(physical)
+        if not file_name:
+            ext = ".ldf" if row.get("Type") == "L" else ".ndf"
+            file_name = f"{db}_{index}{ext}"
+        folder = log_dir if (row.get("Type") == "L" and log_dir) else data_dir or "<目录>"
+        target = ntpath.join(folder, file_name)
+        if target.lower() in used:
+            target = ntpath.join(folder, f"{db}_{file_name}")
+        used.add(target.lower())
+        moves.append(f"    MOVE {tsql_string_literal(row.get('LogicalName'))} TO N'{target}'")
+    options = ["REPLACE", "RECOVERY" if recovery else "NORECOVERY", "STATS = 10"]
+    position = header.get("Position")
+    with_clause = []
+    if isinstance(position, int) and position > 1:
+        with_clause.append(f"    FILE = {position},")
+    with_clause.append(",\n".join(moves) + ",")
+    with_clause.append("    " + ", ".join(options))
+    notes = [
+        f"-- 由 DataGetTool 生成 | 备份文件：{path.name}",
+        f"-- 数据库：{summary.get('database') or db} | 备份类型：{summary.get('backup_type')} | 备份时间：{summary.get('backup_start')}",
+        f"-- 备份软件：{summary.get('software')} | 数据库内部版本：{summary.get('database_version')}",
+        "-- 注意：所有路径均为 SQL Server 服务端路径；执行账号需要 sysadmin / dbcreator 权限。",
+        "-- <目录> 换成实例的数据目录；若同名库已存在且确认可覆盖，取消下一行注释。",
+        "USE [master];",
+        "GO",
+        f"-- ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;",
+        f"RESTORE DATABASE [{db}]",
+        f"FROM DISK = {tsql_string_literal(path)}",
+        "WITH",
+        *with_clause,
+        "GO",
+        "-- 如后续还要继续还原差异 / 日志备份，请把 RECOVERY 改为 NORECOVERY。",
+    ]
+    return "\n".join(notes) + "\n"
+
+
+def write_restore_script(
+    value: str,
+    files: list[dict[str, Any]],
+    header: dict[str, Any] | None = None,
+    db_name: str = "",
+    data_dir: str = "",
+    log_dir: str = "",
+) -> Path:
+    """把还原脚本写到备份文件旁边（<备份文件名>.restore.sql），返回脚本路径。"""
+    path = _require_file(value, "BAK 文件")
+    script = build_restore_script(str(path), files, header, db_name, data_dir, log_dir)
+    target = path.with_name(path.name + ".restore.sql")
+    target.write_text(script, encoding="utf-8-sig")
+    return target
+
+
+# ─── tar / .ba_ ────────────────────────────────────────────────────────────────
 
 def _safe_extract_tar(tar: tarfile.TarFile, output: Path) -> list[str]:
     logs: list[str] = []
@@ -208,10 +907,16 @@ def extract_ba(value: str, output_dir: str = "") -> dict[str, Any]:
             logs.append(f"重命名：{path.name} → {target.name}")
         baks.append(str(target))
     for bak in baks:
-        version, code = get_sql_version(Path(bak))
-        logs.append(f"  {Path(bak).name}：{version or '未识别 SQL Server 版本'}（{code or '—'}），{detect_backup_type(Path(bak))}")
+        bak_path = Path(bak)
+        version, code = get_sql_version(bak_path)
+        note = ""
+        if read_backup_signature(bak_path)["format"] == FORMAT_MSSQLBAK:
+            note = "，需 SQL Server 2022+ 实例读取（低版本报 Msg 3241 / SQLSTATE 37000）"
+        logs.append(f"  {bak_path.name}：{version or '未识别 SQL Server 版本'}（{code or '—'}），{detect_backup_type(bak_path)}{note}")
     return {"ok": True, "action": "ba", "output_dir": str(extract_dir), "bak_files": baks, "logs": logs}
 
+
+# ─── XML ───────────────────────────────────────────────────────────────────────
 
 def check_xml_utf8(path: Path) -> tuple[bool, bool, str | None]:
     has_bom = False

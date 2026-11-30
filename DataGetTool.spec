@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-
+# 单文件打包：python -m PyInstaller DataGetTool.spec   →  dist/DataGetTool.exe
 
 a = Analysis(
-    ['DataGetTool-beta.py'],
+    ['DataGetTool.py'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='DataGetTool-beta',
+    name='DataGetTool',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

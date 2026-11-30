@@ -1,37 +1,37 @@
 # DataGetTool
 
 一个 Windows 桌面小工具（Python + Tkinter 图形界面），用于处理数据备份与导出文件的常用前置工作。
+**单一版本，不再区分 stable / beta**：业务逻辑全部在 `datagettool_core.py`，`DataGetTool.py` 只是界面。
 
 ## 功能
 
-- **TAR 解包还原**：将 `.tar` / `.tar.gz` / `.tgz` 解包，还原出 `.dump` 文件
-- **SQL Server 备份版本识别**：扫描 `.bak` 文件的 MTF 格式头部，读取对应的 SQL Server 内部版本号（覆盖 SQL Server 6.0 – 2025）
-- **压缩备份版本查询**（beta 版）：对 `MSSQLBAK` 格式的压缩备份，自动通过 SQL Server 实例执行 `RESTORE HEADERONLY` 查询版本
-- **.ba_ 文件处理**：自动识别 gzip / 7z 压缩格式，解压后添加 `.bak` 后缀并读取版本
-- **XML 编码检查与转换**：检查所选文件所在文件夹内所有 XML 是否为 UTF-8 编码，非 UTF-8 文件自动批量转换并保存至新文件夹
-- **大 XML 拆分**（beta 版）：超过 100MB 的 XML 自动拆分为多个子文件（每个 100 万 – 250 万行，保持一级子元素完整）
+- **SQL Server 备份诊断**：识别 `.bak` 的格式与来源版本（覆盖 SQL Server 6.0 – 2025），列出本机 SQL Server 实例并标出哪些实例能读取该备份，给出可直接执行的 `RESTORE HEADERONLY / FILELISTONLY` 语句和还原模板
+- **压缩 / 加密备份（`MSSQLBAK` 头）**：SQL Server 2022 起用 `WITH COMPRESSION` / `WITH ENCRYPTION` 生成的备份，版本号在压缩块内。工具会说明它只能还原到 2022+ 实例，低版本实例报 `Msg 3241`（第三方采集工具显示为 `SQLSTATE = 37000`），并可通过 SQL Server 实例读取备份头
+- **读取备份头并生成还原脚本**：连接实例执行 `RESTORE HEADERONLY / FILELISTONLY`，先核对实例版本够不够，把 ODBC 报错翻译成中文提示，按 `FILELISTONLY` 结果生成 `RESTORE DATABASE … WITH MOVE` 脚本（写到备份文件旁边）
+- **TAR 解包还原**：`.tar` / `.tar.gz` / `.tgz` 解包还原出 `.dump` 文件
+- **.ba_ 文件处理**：自动识别 gzip / 7z，解压后添加 `.bak` 后缀并识别版本
+- **XML 编码检查与转换**：检查所在文件夹内所有 XML 是否 UTF-8，非 UTF-8 的批量转换到同级新文件夹；超过 100MB 的 XML 自动拆分为多个子文件（100 万–250 万行/个，保持一级子元素完整）
 
-## 版本说明
+把文件拖到 exe 图标上（或命令行传入路径）会自动开始处理。
 
-| 版本 | 源码 | 说明 |
+## 压缩备份（MSSQLBAK）是怎么回事
+
+| 文件头 | 含义 | 能读取的实例 |
 | --- | --- | --- |
-| 稳定版 | `DataGetTool-stable.py` | 基础功能 + 压缩备份识别提示 |
-| beta 版 | `DataGetTool-beta.py` | 稳定版全部功能 + 压缩备份版本查询 + XML 大文件拆分 |
+| `TAPE` | 未压缩的 MTF 备份，可直接读出版本号 | 任何不低于来源版本的实例 |
+| `MSSQLBAK` | SQL Server 2022+ 的 `WITH COMPRESSION` / `WITH ENCRYPTION` 备份 | 仅 SQL Server 2022 (16.x) 及以上 |
 
-`DataGetTool.py` 为开发主文件，功能与 beta 版同步。
+- 2019 及以下实例读到 `MSSQLBAK` 会报 **Msg 3241「媒体簇格式不正确」**；经 ODBC 的第三方工具（如鼎信诺采集工具）把它显示为 **`SQLSTATE = 37000`**。这不是文件损坏，而是实例版本过低——把采集工具指向 2022+ 实例即可。
+- 鼎信诺等采集工具的“帐套 / 账本 / 会计年”下拉按所选软件类型的模板 SQL 填充，年份为空时先确认软件类型选对（例：天心/天思 Sunlike 系的 `VHED` / `SDEP` 结构）。
+- `MSSQLBAK` 头内偏移 12 的标志位含义未证实，工具只原样展示；是否加密以实例查到的备份头（`KeyAlgorithm` / `EncryptorType`）为准，工具另会按数据分布给出“疑似加密”提示。
 
-## 下载
+## 通过 SQL Server 实例读取备份头
 
-见 [Releases](../../releases) 页面。单文件 exe（PyInstaller 打包），无需安装 Python 环境。
-
-## beta 版：压缩备份版本查询
-
-压缩备份（`MSSQLBAK` 格式）的版本号位于专有压缩块内，无法纯字节扫描读取，需要借助 SQL Server 实例：
-
-1. 菜单 **[设置 → SQL Server 连接设置]** 中配置服务器/实例（如 `.\MSSQLSERVER19`）与认证方式（Windows 集成 / SQL Server 登录）；
-2. 密码**不保存**，每次查询时弹窗输入；
-3. 机器上需有 SQL Server ODBC 驱动（优先使用 ODBC Driver 17）；
-4. 注意：`RESTORE HEADERONLY` 中的文件路径在 **SQL Server 服务器端**解析，备份文件需对 SQL Server 服务账户可读（远程服务器需为其可访问的共享路径）。
+1. 菜单 **[设置 → SQL Server 连接设置…]** 配置服务器/实例与认证方式。留空则每次自动选用本机能读取该备份的实例（优先正在运行的）。对话框里会列出本机实例及版本。
+2. Windows 集成认证失败（`18456`）时会询问是否改用 SQL Server 账号（如 `sa`）重试；密码**不保存**，每次弹窗输入。
+3. 机器上需有 SQL Server ODBC 驱动（优先 ODBC Driver 17；18 也可）。
+4. `DISK` 路径在 **SQL Server 服务端**解析：备份文件需对 SQL Server 服务账户可读（远程服务器需为其可访问的共享路径）。
+5. 读取成功后日志会给出数据库、备份类型、备份时间、来源版本、文件列表，并在备份文件旁生成 `<备份文件名>.restore.sql`；把其中的 `<目录>` 换成实例的数据目录即可执行。
 
 连接配置保存在 exe 同目录的 `DataGetTool-sqlserver.json`（不含密码）。
 
@@ -39,12 +39,30 @@
 
 ```bash
 pip install pyodbc py7zr
-python -m PyInstaller DataGetTool-beta.spec    # beta 版
-python -m PyInstaller DataGetTool-stable.spec  # 稳定版
+python -m PyInstaller DataGetTool.spec      # 产物：dist/DataGetTool.exe（单文件，无需安装 Python）
 ```
 
-- `pyodbc`：beta 版压缩备份版本查询所需（打包必须，运行时缺 ODBC 驱动会提示）
+- `pyodbc`：读取备份头功能所需（打包必须；运行时缺 ODBC 驱动会提示）
 - `py7zr`：可选，仅处理 7z 格式的 `.ba_` 文件时需要
+- 测试：`python -m pytest -q`（不依赖真实 SQL Server，ODBC 用假对象模拟）
+
+## CLI sidecar（工具箱接入）
+
+独立核心：`datagettool_core.py`；JSON 命令行：`datagettool_cli.py`。所有输出都是一行 JSON，退出码 0 = 成功、1 = 失败。
+
+```powershell
+python datagettool_cli.py inspect   --path backup.bak              # 格式 / 版本 / 兼容实例 / 可执行 SQL
+python datagettool_cli.py instances [--path backup.bak]            # 本机实例，可同时判断谁能读该备份
+python datagettool_cli.py header    --path backup.bak --server .\MSSQLSERVER22 `
+                                    --auth sql --user sa --password-env SA_PWD `
+                                    --script-out restore.sql --data-dir D:\MSSQL\Data
+python datagettool_cli.py tar       --path backup.tar --out .\out
+python datagettool_cli.py ba        --path backup.ba_ --out .\out
+python datagettool_cli.py xml       --path data.xml
+```
+
+`header` 不指定 `--server` 时自动选用本机第一个兼容且在运行的实例；失败时返回
+`{"ok": false, "error": {"code", "message", "native_code", "sqlstate", ...}}`，`message` 已是中文可操作提示。
 
 ## 许可证
 
@@ -52,16 +70,4 @@ python -m PyInstaller DataGetTool-stable.spec  # 稳定版
 
 ## 开发说明
 
-本项目采用 **Vibe Coding** 方式开发，全程由 [Kimi Code](https://www.kimi.com/)（Moonshot AI 推出的 AI 编程助手）协作完成：功能实现、调试、打包与发布均由自然语言驱动、AI 辅助编码。
-
-## CLI sidecar（工具箱接入）
-
-独立核心：`datagettool_core.py`；CLI：`datagettool_cli.py`。
-
-```powershell
-python datagettool_cli.py inspect --path backup.bak
-python datagettool_cli.py tar --path backup.tar --out .\out
-python datagettool_cli.py ba --path backup.ba_ --out .\out
-python datagettool_cli.py xml --path data.xml
-```n
-工具箱通过 CLI 调用，不再复制核心逻辑。
+本项目采用 **Vibe Coding** 方式开发，由 AI 编码助手（Kimi Code、OpenCode）协作完成：功能实现、调试、打包与发布均由自然语言驱动、AI 辅助编码。

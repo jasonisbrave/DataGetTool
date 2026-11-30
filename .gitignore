@@ -4,7 +4,8 @@ __pycache__/
 
 # PyInstaller 构建中间产物
 build/
-*.spec
+
+# 打包配方 DataGetTool.spec 纳入版本管理（单一版本，不再按 stable/beta 区分）
 
 # 临时文件
 *.7z
