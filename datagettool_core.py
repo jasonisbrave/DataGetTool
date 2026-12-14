@@ -72,6 +72,8 @@ VERSION_MAP = {
 TAPE_MAGIC = b"TAPE"
 MSCI_MAGIC = b"MSCI"
 OFFSET_AFTER_MSCI = 168
+BACKUP_TYPE_OFFSET = 3750  # 常见布局下的固定偏移
+BACKUP_TYPE_BEFORE_VERSION = 7  # 备份头随介质标签长度整体偏移时，类型字节在内部版本号前 7 字节
 
 # ─── 备份文件格式 ───────────────────────────────────────────────────────────────
 # 普通未压缩备份是 MTF（Microsoft Tape Format），文件头为 TAPE。
@@ -84,7 +86,7 @@ FORMAT_UNKNOWN = "unknown"
 MSSQLBAK_MAGIC = b"MSSQLBAK"
 MSSQLBAK_HEADER_SIZE = 512
 MSSQLBAK_FLAG_COMPRESSED = 0x1  # 观察到的标志位；其余位含义未证实，只原样展示
-MSSQLBAK_MIN_SERVER_MAJOR = 16
+MSSQLBAK_MIN_SERVER = (16, 0)
 
 SQL_MAJOR_PRODUCT = {
     8: "SQL Server 2000",
@@ -98,17 +100,20 @@ SQL_MAJOR_PRODUCT = {
     16: "SQL Server 2022",
     17: "SQL Server 2025",
 }
-# 数据库内部版本号 → 能还原它的最低实例主版本（SQL Server 不支持降级还原）
-VERSION_CODE_MIN_MAJOR = {
-    406: 8, 408: 8, 515: 8, 539: 8,
-    611: 9, 612: 9, 655: 9,
-    660: 10, 661: 10,
-    684: 11, 706: 11,
-    782: 12,
-    852: 13, 854: 13, 868: 13, 869: 13,
-    895: 15, 896: 15, 897: 15, 902: 15, 904: 15,
-    950: 16, 957: 16,
-    997: 17,
+# 数据库内部版本号 → 能还原它的最低实例版本 (major, minor)（SQL Server 不支持降级还原）
+# 必须区分 2008 (10.00/655) 与 2008 R2 (10.50/660,661)：10.00 实例还原 661 备份会报 Msg 3169
+VERSION_CODE_MIN_SERVER = {
+    406: (8, 0), 408: (8, 0), 515: (8, 0), 539: (8, 0),
+    611: (9, 0), 612: (9, 0),
+    655: (10, 0),
+    660: (10, 50), 661: (10, 50),
+    684: (11, 0), 706: (11, 0),
+    782: (12, 0),
+    852: (13, 0), 854: (13, 0),
+    868: (14, 0), 869: (14, 0),
+    895: (15, 0), 896: (15, 0), 897: (15, 0), 902: (15, 0), 904: (15, 0),
+    950: (16, 0), 957: (16, 0),
+    997: (17, 0),
 }
 BACKUP_TYPES = {1: "Database", 2: "Transaction Log", 5: "Differential Database", 12: "Differential File", 13: "Differential Partial"}
 
@@ -139,10 +144,14 @@ def product_name(major: int | None, minor: int = 0) -> str:
     return SQL_MAJOR_PRODUCT.get(major, f"SQL Server ({major}.x)")
 
 
-def min_server_major_for(version_code: int | None) -> int | None:
+def min_server_version_for(version_code: int | None) -> tuple[int, int] | None:
     if version_code is None:
         return None
-    return VERSION_CODE_MIN_MAJOR.get(version_code)
+    return VERSION_CODE_MIN_SERVER.get(version_code)
+
+
+def _instance_version(inst: dict[str, Any]) -> tuple[int, int]:
+    return (inst.get("major") or 0, inst.get("minor") or 0)
 
 
 def get_sql_version(path: Path) -> tuple[str | None, int | None]:
@@ -225,6 +234,11 @@ def estimate_encryption(path: Path, sample_size: int = 65536, min_size: int = 4 
 
 
 def detect_backup_type(path: Path) -> str:
+    types = {
+        b"D": "完整备份 (Full)",
+        b"L": "事务日志备份 (Log)",
+        b"I": "差异备份 (Differential)",
+    }
     try:
         sig = read_backup_signature(path)
         if sig["format"] == FORMAT_MSSQLBAK:
@@ -232,13 +246,16 @@ def detect_backup_type(path: Path) -> str:
         if sig["format"] != FORMAT_MTF:
             return "未知类型"
         with path.open("rb") as f:
-            f.seek(3750)
-            ch = f.read(1)
-        return {
-            b"D": "完整备份 (Full)",
-            b"L": "事务日志备份 (Log)",
-            b"I": "差异备份 (Differential)",
-        }.get(ch, "未知类型")
+            head = f.read(8192)
+        candidates = [BACKUP_TYPE_OFFSET]
+        msci = head.find(MSCI_MAGIC)
+        if msci != -1:
+            candidates.append(msci + len(MSCI_MAGIC) + OFFSET_AFTER_MSCI - BACKUP_TYPE_BEFORE_VERSION)
+        for offset in candidates:
+            label = types.get(head[offset:offset + 1])
+            if label:
+                return label
+        return "未知类型"
     except Exception:  # noqa: BLE001
         return "未知类型"
 
@@ -333,10 +350,10 @@ def list_local_sql_instances() -> list[dict[str, Any]]:
     return result
 
 
-def _instance_can_read(inst: dict[str, Any], min_major: int | None) -> bool:
-    if min_major is None:
+def _instance_can_read(inst: dict[str, Any], min_version: tuple[int, int] | None) -> bool:
+    if min_version is None:
         return True
-    return (inst.get("major") or 0) >= min_major
+    return _instance_version(inst) >= min_version
 
 
 # ─── .bak 诊断 ──────────────────────────────────────────────────────────────────
@@ -368,7 +385,7 @@ def build_bak_hints(
     sig: dict[str, Any],
     version: str | None,
     code: int | None,
-    min_major: int | None,
+    min_version: tuple[int, int] | None,
     instances: list[dict[str, Any]],
     suspect_encrypted: bool | None = None,
 ) -> list[str]:
@@ -401,24 +418,24 @@ def build_bak_hints(
             lines.append(f"文件不是 SQL Server 备份（TAPE / MSSQLBAK）格式；检测到 {det['label']} 文件头。{det['hint']}")
         else:
             lines.append("文件头既不是 TAPE 也不是 MSSQLBAK：不是 SQL Server 原生备份（可能是第三方备份工具格式或已损坏）。")
-    if min_major is not None:
-        need = product_name(min_major)
-        upgrade_hint = "可安装 SQL Server 2022 Express（免费，单库上限 10GB）后还原。" if min_major >= 16 else "请安装相应版本的 SQL Server 实例。"
+    if min_version is not None:
+        need = product_name(*min_version)
+        upgrade_hint = "可安装 SQL Server 2022 Express（免费，单库上限 10GB）后还原。" if min_version[0] >= 16 else "请安装相应版本的 SQL Server 实例。"
         if not instances:
             lines.append(f"本机未发现已安装的 SQL Server 实例。{upgrade_hint}")
         else:
             lines.append(f"本机 SQL Server 实例（需 {need} 及以上）：")
             for inst in instances:
-                ok = _instance_can_read(inst, min_major)
+                ok = _instance_can_read(inst, min_version)
                 detail = f"{inst.get('product')} ({inst.get('version')})" if inst.get("version") else "版本未知"
                 lines.append(
                     f"  {'✓' if ok else '✗'} {inst.get('server'):<22} {detail}  [{inst.get('state') or '状态未知'}]"
                     f"{'' if ok else ' —— 版本过低'}"
                 )
-            if not any(_instance_can_read(i, min_major) for i in instances):
+            if not any(_instance_can_read(i, min_version) for i in instances):
                 lines.append(f"本机没有能读取该备份的实例。{upgrade_hint}")
         for inst in instances:
-            if _instance_can_read(inst, min_major) and inst.get("state") not in (None, "RUNNING"):
+            if _instance_can_read(inst, min_version) and inst.get("state") not in (None, "RUNNING"):
                 lines.append(f"实例 {inst.get('server')} 当前未启动（{inst['state']}）：可执行 net start \"{inst.get('service')}\"。")
     lines.append("提示：备份文件路径按 SQL Server 服务端解析，SQL Server 服务账户需对该文件有读取权限。")
     return lines
@@ -431,16 +448,16 @@ def describe_bak(value: str, instances: list[dict[str, Any]] | None = None, prob
     version, code = get_sql_version(path)
     encryption: dict[str, Any] | None = None
     if sig["format"] == FORMAT_MSSQLBAK:
-        min_major = MSSQLBAK_MIN_SERVER_MAJOR
+        min_version = MSSQLBAK_MIN_SERVER
         encryption = estimate_encryption(path)
     else:
-        min_major = min_server_major_for(code)
+        min_version = min_server_version_for(code)
     if instances is None:
         instances = list_local_sql_instances() if probe_instances else []
     for inst in instances:
-        inst["compatible"] = _instance_can_read(inst, min_major)
+        inst["compatible"] = _instance_can_read(inst, min_version)
     compatible = [inst["server"] for inst in instances if inst["compatible"]]
-    hints = build_bak_hints(path, sig, version, code, min_major, instances, encryption["suspected"] if encryption else None)
+    hints = build_bak_hints(path, sig, version, code, min_version, instances, encryption["suspected"] if encryption else None)
     commands = build_sql_commands(path, compatible)
     return {
         "path": str(path),
@@ -450,8 +467,9 @@ def describe_bak(value: str, instances: list[dict[str, Any]] | None = None, prob
         "version_code": code,
         "backup_type": detect_backup_type(path),
         "encryption_check": encryption,
-        "min_server_major": min_major,
-        "min_server_product": product_name(min_major) if min_major is not None else None,
+        "min_server_major": min_version[0] if min_version is not None else None,
+        "min_server_version": f"{min_version[0]}.{min_version[1]:02d}" if min_version is not None else None,
+        "min_server_product": product_name(*min_version) if min_version is not None else None,
         "local_instances": instances,
         "compatible_instances": compatible,
         "hints": hints,
@@ -670,7 +688,7 @@ def query_backup_header(
     """
     path = _require_file(value, "BAK 文件")
     sig = read_backup_signature(path)
-    need_major = MSSQLBAK_MIN_SERVER_MAJOR if sig["format"] == FORMAT_MSSQLBAK else min_server_major_for(get_sql_version(path)[1])
+    need_version = MSSQLBAK_MIN_SERVER if sig["format"] == FORMAT_MSSQLBAK else min_server_version_for(get_sql_version(path)[1])
     try:
         import pyodbc
     except ImportError as exc:
@@ -701,9 +719,11 @@ def query_backup_header(
         except Exception as exc:  # noqa: BLE001
             info = explain_sql_error(exc)
             raise ToolError("SQL_CONNECT_FAILED", f"无法读取 {server} 的版本信息：{exc}", exit_code=EXIT_CODES["SQL_ERROR"], extra=info) from exc
-        if need_major and (server_info["major"] or 0) < need_major:
-            usable = [i["server"] for i in (instances or list_local_sql_instances()) if _instance_can_read(i, need_major)]
-            message = f"{server} 是 {server_info['product']}（{server_info['version']}），无法读取该备份：需要 {product_name(need_major)} 及以上实例。"
+        if need_version and (
+            server_info["major"] is None or (server_info["major"], server_info["minor"] or 0) < need_version
+        ):
+            usable = [i["server"] for i in (instances or list_local_sql_instances()) if _instance_can_read(i, need_version)]
+            message = f"{server} 是 {server_info['product']}（{server_info['version']}），无法读取该备份：需要 {product_name(*need_version)} 及以上实例。"
             if usable:
                 message += "本机可用：" + "、".join(usable) + "。"
             raise ToolError("SERVER_TOO_OLD", message, exit_code=EXIT_CODES["SQL_ERROR"])

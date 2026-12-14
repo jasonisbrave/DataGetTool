@@ -122,6 +122,51 @@ def test_describe_plain_backup_min_version(tmp_path, fake_instances):
     assert info["compatible_instances"] == [".\\MSSQLSERVER19", ".\\MSSQLSERVER22"]
 
 
+SQL_SERVER_2008 = {
+    "name": "SQL08", "server": ".\\SQL08", "full_server": "PC\\SQL08", "service": "MSSQL$SQL08",
+    "instance_id": "MSSQL10.SQL08", "version": "10.0.1600.22", "major": 10, "minor": 0,
+    "product": "SQL Server 2008", "state": "RUNNING",
+}
+
+
+def test_2008r2_backup_requires_2008r2_not_2008(tmp_path):
+    # 661 = 2008 R2 (10.50)：10.00 实例（2008）还原会报 Msg 3169，不能算兼容
+    instances = [dict(SQL_SERVER_2008), dict(FAKE_INSTANCES[0])]
+    p = make_tape(tmp_path / "ufdata.bak", code=661)
+    info = core.describe_bak(str(p), instances=instances)
+    assert info["min_server_version"] == "10.50"
+    assert info["min_server_product"] == "SQL Server 2008 R2"
+    assert info["compatible_instances"] == [".\\MSSQLSERVER08"]
+    text = "\n".join(info["hints"])
+    assert "需 SQL Server 2008 R2 及以上" in text
+    assert "✗ .\\SQL08" in text and "✓ .\\MSSQLSERVER08" in text
+
+
+def test_2008_backup_min_version_is_10_0(tmp_path, fake_instances):
+    # 655 = 2008 (10.00)：10.50 实例可以还原
+    p = make_tape(tmp_path / "old.bak", code=655)
+    info = core.describe_bak(str(p))
+    assert info["min_server_version"] == "10.00" and info["min_server_product"] == "SQL Server 2008"
+    assert info["compatible_instances"] == [".\\MSSQLSERVER08", ".\\MSSQLSERVER19", ".\\MSSQLSERVER22"]
+
+
+def test_2017_backup_min_version_is_14_0(tmp_path, fake_instances):
+    # 869 = 2017 (14.0)，不能落在 2016 (13.0) 上
+    p = make_tape(tmp_path / "y2017.bak", code=869)
+    info = core.describe_bak(str(p))
+    assert info["min_server_version"] == "14.00" and info["min_server_product"] == "SQL Server 2017"
+    assert info["compatible_instances"] == [".\\MSSQLSERVER19", ".\\MSSQLSERVER22"]
+
+
+def test_backup_type_reads_relative_to_msci(tmp_path):
+    # 备份头随标签长度整体偏移时，类型字节在版本号前 7 字节（真实 UFDATA 备份在 3749）
+    p = make_tape(tmp_path / "full.bak", code=661, msci_offset=3584)
+    data = bytearray(p.read_bytes())
+    data[3584 + 4 + core.OFFSET_AFTER_MSCI - 7] = ord("D")
+    p.write_bytes(bytes(data))
+    assert core.detect_backup_type(p) == "完整备份 (Full)"
+
+
 def test_sql_path_single_quote_is_escaped(tmp_path):
     p = tmp_path / "it's.bak"
     p.write_bytes(b"TAPE" + b"\0" * 8192)
@@ -244,6 +289,17 @@ def test_header_refuses_old_instance_before_running_restore(tmp_path, fake_insta
     assert exc.value.code == "SERVER_TOO_OLD"
     assert "SQL Server 2008 R2" in exc.value.message and "SQL Server 2022" in exc.value.message
     assert ".\\MSSQLSERVER22" in exc.value.message  # 告诉用户本机哪个能用
+    assert not any("RESTORE" in sql for sql in fake_pyodbc["conn"].executed)
+
+
+def test_header_refuses_2008_for_2008r2_backup(tmp_path, fake_instances, fake_pyodbc):
+    fake_pyodbc["conn"] = FakeConn(server_version="10.0.1600.22")
+    p = make_tape(tmp_path / "ufdata.bak", code=661)
+    with pytest.raises(core.ToolError) as exc:
+        core.query_backup_header(str(p), server=".\\SQL08", instances=[dict(SQL_SERVER_2008), dict(FAKE_INSTANCES[0])])
+    assert exc.value.code == "SERVER_TOO_OLD"
+    assert "需要 SQL Server 2008 R2" in exc.value.message
+    assert ".\\MSSQLSERVER08" in exc.value.message
     assert not any("RESTORE" in sql for sql in fake_pyodbc["conn"].executed)
 
 
