@@ -252,41 +252,63 @@ class DataGetTool:
         """SQL Server 连接设置对话框（用于读取压缩备份的备份头）。密码不保存。"""
         win = tk.Toplevel(self.root)
         win.title("SQL Server 连接设置")
-        win.geometry("460x300")
         win.transient(self.root)
         win.grab_set()
+        win.resizable(False, False)
 
         cfg = dict(self.sql_config)
         server_var = tk.StringVar(value=cfg.get("server") or "")
         auth_var = tk.StringVar(value="sql" if cfg.get("auth") == "sql" else "windows")
         user_var = tk.StringVar(value=cfg.get("user") or "")
 
-        tk.Label(win, text="服务器/实例:").grid(row=0, column=0, sticky="w", padx=10, pady=(15, 5))
-        tk.Entry(win, textvariable=server_var, width=34).grid(row=0, column=1, padx=10, pady=(15, 5))
+        # 说明文字限定宽度换行：否则本机实例多时会把横跨两列的标签撑到近千像素，把右侧控件挤出窗口
+        wrap = 440
+        body = tk.Frame(win, padx=14, pady=10)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
 
-        tk.Label(win, text="认证方式:").grid(row=1, column=0, sticky="w", padx=10, pady=5)
-        auth_frame = tk.Frame(win)
-        auth_frame.grid(row=1, column=1, sticky="w", padx=10, pady=5)
-        tk.Radiobutton(auth_frame, text="Windows 集成认证", variable=auth_var, value="windows").pack(anchor="w")
-        tk.Radiobutton(auth_frame, text="SQL Server 登录", variable=auth_var, value="sql").pack(anchor="w")
+        tk.Label(body, text="服务器/实例:").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        tk.Entry(body, textvariable=server_var, width=40).grid(row=0, column=1, sticky="ew", pady=(0, 8))
 
-        tk.Label(win, text="用户名:").grid(row=2, column=0, sticky="w", padx=10, pady=5)
-        tk.Entry(win, textvariable=user_var, width=34).grid(row=2, column=1, padx=10, pady=5)
+        def sync_user() -> None:
+            user_entry.config(state="normal" if auth_var.get() == "sql" else "disabled")
+
+        tk.Label(body, text="认证方式:").grid(row=1, column=0, sticky="w", pady=(0, 8))
+        auth_frame = tk.Frame(body)
+        auth_frame.grid(row=1, column=1, sticky="w", pady=(0, 8))
+        tk.Radiobutton(auth_frame, text="Windows 集成认证", variable=auth_var, value="windows", command=sync_user).pack(
+            side="left"
+        )
+        tk.Radiobutton(auth_frame, text="SQL Server 登录", variable=auth_var, value="sql", command=sync_user).pack(
+            side="left", padx=(16, 0)
+        )
+
+        tk.Label(body, text="用户名:").grid(row=2, column=0, sticky="w", pady=(0, 8))
+        user_entry = tk.Entry(body, textvariable=user_var, width=40)
+        user_entry.grid(row=2, column=1, sticky="ew", pady=(0, 8))
 
         local = core.list_local_sql_instances()
-        local_text = "本机实例：" + ("；".join(f"{i['server']} ({i['product']})" for i in local) if local else "未发现")
+        if local:
+            instance_lines = ["本机实例："] + [
+                f"  {i['server']:<20} {i.get('product') or '版本未知'}  [{i.get('state') or '状态未知'}]" for i in local
+            ]
+        else:
+            instance_lines = ["本机实例：未发现 SQL Server 实例"]
         tk.Label(
-            win,
+            body, text="\n".join(instance_lines), fg="gray", justify="left", anchor="w", wraplength=wrap
+        ).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        tk.Label(
+            body,
             text=(
-                f"{local_text}\n"
-                "留空则每次自动选用本机能读取该备份的实例。\n"
+                "服务器留空时，每次自动选用本机能读取该备份的实例。\n"
                 "密码不保存，每次查询时弹窗输入。\n"
-                "提示：备份文件路径在 SQL Server 服务端解析，\n"
-                "需对 SQL Server 服务账户可读。"
+                "提示：备份文件路径在 SQL Server 服务端解析，需对 SQL Server 服务账户可读。"
             ),
             fg="gray",
             justify="left",
-        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=10, pady=5)
+            anchor="w",
+            wraplength=wrap,
+        ).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 12))
 
         def on_save() -> None:
             self.sql_config = {
@@ -302,7 +324,19 @@ class DataGetTool:
             self.refresh_sql_status()
             win.destroy()
 
-        tk.Button(win, text="保存", command=on_save, width=12).grid(row=4, column=0, columnspan=2, pady=8)
+        buttons = tk.Frame(body)
+        buttons.grid(row=5, column=0, columnspan=2, sticky="e")
+        tk.Button(buttons, text="保存", command=on_save, width=10).pack(side="left")
+        tk.Button(buttons, text="取消", command=win.destroy, width=10).pack(side="left", padx=(8, 0))
+        win.bind("<Escape>", lambda _event: win.destroy())
+
+        # 尺寸按内容自适应（实例数量不同高度也不同），并居中到主窗口
+        sync_user()
+        win.update_idletasks()
+        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 3
+        win.geometry(f"{width}x{height}+{x}+{y}")
 
     # ─── 执行 ─────────────────────────────────────────────────────────────
     def execute_extract(self) -> None:
