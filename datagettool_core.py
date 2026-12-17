@@ -1179,7 +1179,34 @@ def split_large_xml(
     return split_files, None
 
 
-def process_xml(value: str) -> dict[str, Any]:
+# 拆分后取数仍需与子文件放在一起的同目录文件：公共档案.xml 与总账等数据文件配套导入
+SPLIT_COMPANIONS = ("公共档案.xml",)
+
+
+def copy_split_companions(source_dir: Path, split_file: Path, split_folder: Path, logs: list[str]) -> list[str]:
+    """把与被拆分文件同目录的配套文件（SPLIT_COMPANIONS）复制进拆分文件夹，返回复制后的路径。
+
+    复制而非移动：原目录保持完整，重新拆分时仍能带上配套文件。被拆分的文件本身跳过。
+    """
+    copied: list[str] = []
+    for name in SPLIT_COMPANIONS:
+        companion = source_dir / name
+        if companion == split_file:
+            continue
+        if not companion.is_file():
+            logs.append(f"同目录没有 {name}，拆分文件夹不附带")
+            continue
+        try:
+            shutil.copy2(companion, split_folder / name)
+        except OSError as exc:
+            logs.append(f"复制 {name} 到拆分文件夹失败：{exc}")
+            continue
+        copied.append(str(split_folder / name))
+        logs.append(f"已复制 {name} 到拆分文件夹")
+    return copied
+
+
+def process_xml(value: str, split_threshold_mb: int = 100) -> dict[str, Any]:
     source = _require_file(value, "XML 文件")
     folder = source.parent
     xml_files = sorted(path for path in folder.iterdir() if path.is_file() and path.suffix.lower() == ".xml")
@@ -1193,6 +1220,7 @@ def process_xml(value: str) -> dict[str, Any]:
     converted_folder = None
     split_folder = None
     split_files: list[str] = []
+    copied_files: list[str] = []
     file_to_split = source
     if non_utf8:
         converted_folder = folder / ("UTF8转换_" + time.strftime("%Y%m%d_%H%M%S"))
@@ -1203,14 +1231,16 @@ def process_xml(value: str) -> dict[str, Any]:
             logs.append(f"转换 {path.name}：{'成功' if ok else '失败'}{f'（{enc}）' if enc else ''}{f'：{exc}' if exc else ''}")
         file_to_split = converted_folder / source.name
     size_mb = file_to_split.stat().st_size / 1024 / 1024
-    if file_to_split.stat().st_size > 100 * 1024 * 1024:
+    if file_to_split.stat().st_size > split_threshold_mb * 1024 * 1024:
         split_folder = (converted_folder or folder) / ("拆分_" + time.strftime("%Y%m%d_%H%M%S"))
         split_folder.mkdir(parents=True, exist_ok=True)
         split_files, exc = split_large_xml(file_to_split, split_folder, logs)
         if exc:
             logs.append(f"拆分失败：{exc}")
+        if split_files:
+            copied_files = copy_split_companions(file_to_split.parent, file_to_split, split_folder, logs)
     else:
-        logs.append(f"{size_mb:.1f}MB，未超过 100MB，无需拆分")
+        logs.append(f"{size_mb:.1f}MB，未超过 {split_threshold_mb}MB，无需拆分")
     return {
         "ok": True,
         "action": "xml",
@@ -1218,6 +1248,7 @@ def process_xml(value: str) -> dict[str, Any]:
         "converted_folder": str(converted_folder) if converted_folder else None,
         "split_folder": str(split_folder) if split_folder else None,
         "split_files": split_files,
+        "copied_files": copied_files,
         "non_utf8": [path.name for path in non_utf8],
         "logs": logs,
     }

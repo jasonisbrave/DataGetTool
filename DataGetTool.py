@@ -44,7 +44,8 @@ ABOUT_TEXT = (
     "处理 .ba_ 文件（gzip 或 7z 压缩），解压后添加 .bak 后缀\n"
     "导入 .xml 文件：检查所在文件夹所有 XML 是否 UTF-8 编码，\n"
     "非 UTF-8 文件自动转换为 UTF-8 并保存到同级新文件夹；\n"
-    "超过 100MB 的 XML 自动拆分为多个子文件（100万–250万行/个）"
+    "超过 100MB 的 XML 自动拆分为多个子文件（100万–250万行/个），\n"
+    "并把同目录的 公共档案.xml 复制到拆分文件夹"
 )
 
 
@@ -392,6 +393,8 @@ class DataGetTool:
             message = f"全部 {total} 个 XML 文件均为 UTF-8 编码。"
         if result["split_files"]:
             message += f"\n\n已拆分为 {len(result['split_files'])} 个子文件：\n{result['split_folder']}"
+            if result.get("copied_files"):
+                message += "\n已一并复制：" + "、".join(Path(p).name for p in result["copied_files"])
         elif result["split_folder"]:
             message += f"\n\n拆分未成功，详见日志。"
         self._show(lambda: messagebox.showinfo("处理完成", message))
