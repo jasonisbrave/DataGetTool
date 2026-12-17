@@ -1,4 +1,4 @@
-"""DataGetTool v0.1.1 —— 单一版本的桌面工具（tkinter）。
+"""DataGetTool v0.1.2 —— 单一版本的桌面工具（tkinter）。
 
 业务逻辑全部在 datagettool_core.py，这里只负责界面、线程与弹窗。
 
@@ -26,7 +26,7 @@ if not getattr(sys, "frozen", False):
 
 import datagettool_core as core  # noqa: E402
 
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 _VERSION_LABEL = "SQL Server 版本："
 # 日志里需要高亮的版本名：来自核心的映射表，长名优先（"SQL Server 2008 R2" 不会被 "SQL Server 2008" 截断）
 _VERSION_NAMES = sorted(

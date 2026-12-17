@@ -1,6 +1,6 @@
 [project]
 name = "datagettool-core"
-version = "0.1.1"
+version = "0.1.2"
 description = "DataGetTool 备份处理核心 + JSON CLI sidecar（不启动 tkinter）"
 requires-python = ">=3.12"
 dependencies = []
