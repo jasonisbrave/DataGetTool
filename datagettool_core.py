@@ -1010,7 +1010,13 @@ def convert_xml_to_utf8(source: Path, target: Path) -> tuple[bool, str | None, s
         return False, source_encoding, f"写入失败：{exc}"
 
 
-def split_large_xml(path: Path, output_dir: Path, logs: list[str] | None = None) -> tuple[list[str], str | None]:
+def split_large_xml(
+    path: Path,
+    output_dir: Path,
+    logs: list[str] | None = None,
+    max_lines: int = 2_500_000,
+    min_lines: int = 1_000_000,
+) -> tuple[list[str], str | None]:
     budget = logs if logs is not None else []
     try:
         content = path.read_text(encoding="utf-8-sig")
@@ -1125,6 +1131,7 @@ def split_large_xml(path: Path, output_dir: Path, logs: list[str] | None = None)
                                 elements.append(
                                     (element_start, nt_end, len(re.findall(r">\s*<", content[element_start:nt_end])) + 1)
                                 )
+                                search_pos = nt_end
                                 break
                     elif not nt_text.rstrip().endswith("/>"):
                         open_name = re.match(r"<([^\s/>]+)", nt_text)
@@ -1137,14 +1144,13 @@ def split_large_xml(path: Path, output_dir: Path, logs: list[str] | None = None)
                 pos = tag_end
     if not elements:
         return [], "未找到一级子元素"
-    target_max, target_min = 2_500_000, 1_000_000
     total_lines = sum(item[2] for item in elements)
     budget.append(f"共 {len(elements)} 个一级子元素，预计约 {total_lines} 行")
     chunks: list[list[tuple[int, int]]] = []
     current: list[tuple[int, int]] = []
     current_lines = 0
     for start, end, lines in elements:
-        if current and current_lines + lines > target_max and current_lines >= target_min:
+        if current and current_lines + lines > max_lines and current_lines >= min_lines:
             chunks.append(current)
             current = []
             current_lines = 0
