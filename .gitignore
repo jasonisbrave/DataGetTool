@@ -14,3 +14,8 @@ build/
 # 本地产物
 *.exe
 dist/
+
+# 运行时生成的连接配置与还原记录（exe 或脚本同目录）
+DataGetTool-sqlserver.json
+DataGetTool-postgresql.json
+DataGetTool-restored.json
