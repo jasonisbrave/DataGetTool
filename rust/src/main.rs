@@ -2,6 +2,8 @@ use chrono::Local;
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use flate2::read::GzDecoder;
 use regex::Regex;
+use odbc_api::buffers::TextRowSet;
+use odbc_api::{ConnectionOptions, Cursor, Environment, ResultSetMetadata};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -54,7 +56,8 @@ fn main() -> ExitCode {
         "ba" => command_ba(&args[1..]),
         "xml" => command_xml(&args[1..]),
         "instances" => command_instances(&args[1..]),
-        "header" | "restore" => proxy_python(&args),
+        "header" => command_header(&args[1..]),
+        "restore" => command_restore(&args[1..]),
         _ => Err(AppError::input(format!("未知命令：{}", args[0]))),
     };
     match result {
@@ -77,7 +80,7 @@ fn print_usage() {
            inspect --path X.bak\n\
            tar --path X.tar|.tar.gz|.tgz [--out DIR]\n\
            ba --path X.ba_ [--out DIR]\n\
-           xml | instances | header | restore  (proxied to Python CLI)\n\
+           xml | instances | header | restore\n\
          Output is one JSON document; exit code 0=ok, non-zero=error."
     );
 }
@@ -330,10 +333,15 @@ fn tsql_literal(value: &str) -> String {
     format!("N'{}'", value.replace('\'', "''"))
 }
 
-fn sql_commands(path: &Path) -> Value {
+fn sql_commands(path: &Path, compatible: &[String]) -> Value {
     let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
+    let connect_hint = if let Some(server) = compatible.first() {
+        format!("-- 在 SSMS 中连接 {server}（或其它兼容实例）后执行：")
+    } else {
+        "-- 在 SSMS 中连接兼容的 SQL Server 实例后执行：".to_string()
+    };
     json!({
-        "connect_hint": "-- 在 SSMS 中连接兼容的 SQL Server 实例后执行：",
+        "connect_hint": connect_hint,
         "headeronly": format!("RESTORE HEADERONLY FROM {disk};"),
         "filelistonly": format!("RESTORE FILELISTONLY FROM {disk};"),
         "restore_template": format!("-- 还原为临时库：把 <数据文件LogicalName> 换成 FILELISTONLY 的 LogicalName，路径为 SQL Server 服务端路径\nRESTORE DATABASE [<数据库名>]\nFROM {disk}\nWITH MOVE N'<数据文件LogicalName>' TO N'<目录>\\<数据库名>.mdf',\n     MOVE N'<日志LogicalName>'     TO N'<目录>\\<数据库名>_log.ldf',\n     REPLACE, STATS = 10;")
@@ -572,8 +580,8 @@ fn command_inspect(args: &[String]) -> AppResult<Value> {
         "min_server_product": min.map(|value| product_name(value.0, value.1)),
         "local_instances": instances,
         "compatible_instances": compatible,
-        "hints": hints(&signature, None, code, min, &encryption, &instances),
-        "sql_commands": sql_commands(&path),
+        "hints": hints(&signature, version.as_deref(), code, min, &encryption, &instances),
+        "sql_commands": sql_commands(&path, &compatible),
         "logs": all_logs
     }))
 }
@@ -1093,38 +1101,682 @@ fn command_xml(args: &[String]) -> AppResult<Value> {
     }))
 }
 
-fn proxy_python(args: &[String]) -> AppResult<Value> {
-    let script = env::var("DATAGETTOOL_PY_CLI").ok().map(PathBuf::from).or_else(|| {
-        let exe = env::current_exe().ok()?;
-        for parent in exe.ancestors().skip(1) {
-            let candidate = parent.join("datagettool_cli.py");
+fn odbc_drivers() -> Vec<String> {
+    let mut drivers = Vec::new();
+    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers") {
+        for (name, _) in key.enum_values().flatten() {
+            drivers.push(name);
+        }
+    }
+    drivers
+}
+
+fn pick_odbc_driver(explicit: &str) -> Option<String> {
+    if !explicit.trim().is_empty() {
+        return Some(explicit.trim().to_string());
+    }
+    let available = odbc_drivers();
+    for candidate in [
+        "ODBC Driver 17 for SQL Server",
+        "SQL Server Native Client 11.0",
+        "SQL Server Native Client 10.0",
+        "ODBC Driver 18 for SQL Server",
+        "SQL Server",
+    ] {
+        if available.iter().any(|name| name == candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn sql_connection_string(driver: &str, server: &str, auth: &str, user: &str, password: &str) -> String {
+    let mut parts = vec![format!("DRIVER={{{driver}}}"), format!("SERVER={}", if server.is_empty() { "." } else { server })];
+    if driver.starts_with("ODBC Driver 1") {
+        parts.push("Encrypt=no".into());
+        parts.push("TrustServerCertificate=yes".into());
+    }
+    if auth == "sql" {
+        parts.push(format!("UID={user}"));
+        parts.push(format!("PWD={password}"));
+    } else {
+        parts.push("Trusted_Connection=yes".into());
+    }
+    parts.join(";") + ";"
+}
+
+fn pick_sql_server(instances: &[Value], min: Option<(u8, u8)>) -> String {
+    let compatible: Vec<&Value> = instances.iter().filter(|instance| instance_can_read(instance, min)).collect();
+    for instance in &compatible {
+        if instance.get("state").and_then(Value::as_str) == Some("RUNNING") {
+            if let Some(server) = instance.get("server").and_then(Value::as_str) {
+                return server.to_string();
+            }
+        }
+    }
+    compatible.first().and_then(|instance| instance.get("server")).and_then(Value::as_str).unwrap_or(".").to_string()
+}
+
+fn odbc_query(connection: &odbc_api::Connection<'_>, sql: &str, timeout: u32) -> Result<Vec<Value>, String> {
+    let Some(mut cursor) = connection.execute(sql, (), Some(timeout as usize)).map_err(|error| format!("{error}"))? else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = cursor.column_names().map_err(|error| format!("{error}"))?.filter_map(Result::ok).collect();
+    let mut buffers = TextRowSet::for_cursor(100, &mut cursor, Some(4 * 1024 * 1024)).map_err(|error| format!("{error}"))?;
+    let mut row_set = cursor.bind_buffer(&mut buffers).map_err(|error| format!("{error}"))?;
+    let mut rows = Vec::new();
+    while let Some(batch) = row_set.fetch().map_err(|error| format!("{error}"))? {
+        for row_index in 0..batch.num_rows() {
+            let mut object = serde_json::Map::new();
+            for column_index in 0..batch.num_cols() {
+                let value = batch.at_as_str(column_index, row_index).ok().flatten().map(|value| Value::String(value.to_string())).unwrap_or(Value::Null);
+                let name = names.get(column_index).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("column_{column_index}"));
+                object.insert(name, value);
+            }
+            rows.push(Value::Object(object));
+        }
+    }
+    Ok(rows)
+}
+
+fn row_text(row: &Value, name: &str) -> Option<String> {
+    row.get(name).and_then(Value::as_str).map(|value| value.to_string())
+}
+
+fn row_bool(row: &Value, name: &str) -> bool {
+    match row.get(name) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(value)) => matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        _ => false,
+    }
+}
+
+fn header_summary(row: &Value) -> Value {
+    let software_major = row_text(row, "SoftwareVersionMajor").and_then(|value| value.parse::<u8>().ok());
+    let software_minor = row_text(row, "SoftwareVersionMinor").and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
+    let software_build = row_text(row, "SoftwareVersionBuild").unwrap_or_default();
+    let database_version = row_text(row, "DatabaseVersion");
+    json!({
+        "database": row_text(row, "DatabaseName"),
+        "backup_type": row_text(row, "BackupTypeDescription").or_else(|| row_text(row, "BackupType")),
+        "server": row_text(row, "ServerName"),
+        "backup_start": row_text(row, "BackupStartDate"),
+        "backup_finish": row_text(row, "BackupFinishDate"),
+        "software": software_major.map(|major| format!("{} ({major}.{software_minor}.{software_build})", product_name(major, software_minor))),
+        "database_version": database_version,
+        "database_version_name": database_version.as_deref().and_then(|value| value.parse::<i16>().ok()).map(version_name),
+        "compressed": row_bool(row, "Compressed"),
+        "encrypted": row_bool(row, "KeyAlgorithm") || row_bool(row, "EncryptorType"),
+        "has_checksums": row_bool(row, "HasBackupChecksums"),
+        "damaged": row_bool(row, "IsDamaged"),
+        "position": row_text(row, "Position")
+    })
+}
+
+fn restore_script(path: &Path, files: &[Value], database: &str, data_dir: &str, log_dir: &str) -> String {
+    let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
+    let mut lines = vec![
+        format!("-- 还原脚本（路径按 SQL Server 服务端解析）：{database}"),
+        format!("RESTORE DATABASE [{}]", database.replace(']', "]]")),
+        format!("FROM {disk}"),
+        "WITH".to_string(),
+    ];
+    let mut moves = Vec::new();
+    for file in files {
+        let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
+        let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
+        if logical.is_empty() {
+            continue;
+        }
+        let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
+        let is_log = logical.to_ascii_lowercase().contains("log") || base_name.to_ascii_lowercase().ends_with(".ldf");
+        let directory = if is_log { log_dir } else { data_dir };
+        let target = if directory.trim().is_empty() {
+            physical.to_string()
+        } else {
+            format!("{}\\{}", directory.trim_end_matches(['\\', '/']), base_name)
+        };
+        moves.push(format!("MOVE N'{}' TO N'{}'", logical.replace('\'', "''"), target.replace('\'', "''")));
+    }
+    for (index, line) in moves.iter().enumerate() {
+        lines.push(format!("     {}{}", line, if index + 1 < moves.len() { "," } else { "," }));
+    }
+    lines.push("     REPLACE, STATS = 10;".to_string());
+    lines.join("\n")
+}
+
+fn command_header(args: &[String]) -> AppResult<Value> {
+    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("header 需要 --path"))?;
+    let path = require_file(&value, "BAK 文件")?;
+    let signature = read_signature(&path);
+    let format = signature.get("format").and_then(Value::as_str).unwrap_or(FORMAT_UNKNOWN).to_string();
+    let (version, code) = sql_version(&path);
+    let min = if format == FORMAT_MSSQLBAK { Some((16u8, 0u8)) } else { min_server(code) };
+    let instances = list_local_sql_instances();
+    let server = arg_value(args, "--server").unwrap_or_else(|| pick_sql_server(&instances, min));
+    let auth = arg_value(args, "--auth").unwrap_or_else(|| "windows".into());
+    let user = arg_value(args, "--user").unwrap_or_default();
+    let password = env::var(arg_value(args, "--password-env").unwrap_or_default()).unwrap_or_else(|_| arg_value(args, "--password").unwrap_or_default());
+    let timeout = arg_value(args, "--timeout").and_then(|value| value.parse::<u32>().ok()).unwrap_or(10);
+    let driver = pick_odbc_driver(&arg_value(args, "--driver").unwrap_or_default()).ok_or_else(|| AppError { code: "NO_ODBC_DRIVER", message: "未找到可用的 SQL Server ODBC 驱动，请安装「ODBC Driver 17/18 for SQL Server」。".into(), exit_code: 7 })?;
+    let connection_string = sql_connection_string(&driver, &server, &auth, &user, &password);
+    let environment = Environment::new().map_err(|error| AppError::internal(format!("初始化 ODBC 失败：{error}")))?;
+    let connection = environment.connect_with_connection_string(&connection_string, ConnectionOptions { login_timeout_sec: Some(timeout.max(1)), ..Default::default() }).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法连接 {server}：{error}"), exit_code: 6 })?;
+    let server_rows = odbc_query(&connection, "SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS ProductVersion, CONVERT(varchar(100), SERVERPROPERTY('Edition')) AS Edition, CONVERT(varchar(128), SERVERPROPERTY('ServerName')) AS ServerName", timeout).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法读取 {server} 的版本信息：{error}"), exit_code: 6 })?;
+    let server_row = server_rows.first().cloned().unwrap_or(Value::Null);
+    let product_version = row_text(&server_row, "ProductVersion").unwrap_or_default();
+    let server_major = product_version.split('.').next().and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
+    let server_minor = product_version.split('.').nth(1).and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
+    if let Some((need_major, need_minor)) = min {
+        if (server_major, server_minor) < (need_major, need_minor) {
+            return Err(AppError { code: "SERVER_TOO_OLD", message: format!("{server} 是 {}，无法读取该备份：需要 {} 及以上实例。", product_name(server_major, server_minor), product_name(need_major, need_minor)), exit_code: 6 });
+        }
+    }
+    let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
+    odbc_query(&connection, "SET NOCOUNT ON", timeout).ok();
+    let header_rows = odbc_query(&connection, &format!("RESTORE HEADERONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE HEADERONLY 失败：{error}"), exit_code: 6 })?;
+    if header_rows.is_empty() {
+        return Err(AppError { code: "NO_BACKUPSET", message: "备份文件中没有可识别的备份集（文件可能不完整）。".into(), exit_code: 6 });
+    }
+    let include_files = !args.iter().any(|arg| arg == "--no-files");
+    let files = if include_files {
+        odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY 失败：{error}"), exit_code: 6 })?
+    } else {
+        Vec::new()
+    };
+    let summary = header_summary(&header_rows[0]);
+    let db_name = arg_value(args, "--db-name").or_else(|| summary.get("database").and_then(Value::as_str).map(|value| value.to_string())).unwrap_or_default();
+    let mut result = json!({
+        "ok": true,
+        "action": "header",
+        "path": path.to_string_lossy(),
+        "server": {
+            "version": product_version,
+            "major": server_major,
+            "minor": server_minor,
+            "product": product_name(server_major, server_minor),
+            "edition": row_text(&server_row, "Edition"),
+            "server_name": row_text(&server_row, "ServerName")
+        },
+        "server_requested": server,
+        "format": format,
+        "version": version,
+        "version_code": code,
+        "backup_count": header_rows.len(),
+        "summary": summary,
+        "header": header_rows,
+        "files": files
+    });
+    if !files.is_empty() && !db_name.is_empty() {
+        let script = restore_script(&path, &files, &db_name, &arg_value(args, "--data-dir").unwrap_or_default(), &arg_value(args, "--log-dir").unwrap_or_default());
+        result["script_text"] = Value::String(script.clone());
+        if let Some(target) = arg_value(args, "--script-out") {
+            if !target.trim().is_empty() {
+                let target = PathBuf::from(&target);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|error| AppError::input(format!("创建脚本目录失败：{error}")))?;
+                }
+                fs::write(&target, format!("\u{feff}{script}")).map_err(|error| AppError::input(format!("写入脚本失败：{error}")))?;
+                result["script"] = Value::String(target.to_string_lossy().to_string());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn is_pg_archive(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else { return false; };
+    let mut magic = [0u8; 5];
+    file.read_exact(&mut magic).is_ok() && &magic == b"PGDMP"
+}
+
+fn pg_tools_usable(folder: &Path) -> bool {
+    folder.join("psql.exe").is_file() && folder.join("pg_restore.exe").is_file()
+}
+
+fn find_pg_bin(explicit: &str, prefer_major: u8) -> Option<PathBuf> {
+    if !explicit.trim().is_empty() {
+        let folder = PathBuf::from(explicit);
+        return pg_tools_usable(&folder).then_some(folder);
+    }
+    let mut roots = Vec::new();
+    if let Ok(entries) = fs::read_dir(r"C:\Program Files\PostgreSQL") {
+        roots.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    let mut candidates: Vec<(u8, u8, PathBuf)> = Vec::new();
+    for root in roots {
+        let bin = root.join("bin");
+        if !pg_tools_usable(&bin) {
+            continue;
+        }
+        let major = root.file_name().and_then(|name| name.to_str()).and_then(|name| name.trim_start_matches(|c: char| !c.is_ascii_digit()).split('.').next()).and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
+        candidates.push((if prefer_major != 0 && major == prefer_major { 1 } else { 0 }, major, bin));
+    }
+    candidates.sort_by_key(|(preferred, major, _)| (*preferred, *major));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+fn pg_env(password: &str, base: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = env::vars().collect();
+    env.retain(|(key, _)| !matches!(key.as_str(), "PGPASSWORD" | "PGCLIENTENCODING" | "LC_ALL" | "LC_MESSAGES" | "PGOPTIONS" | "PGCONNECT_TIMEOUT"));
+    env.extend([
+        ("PGCLIENTENCODING".into(), "UTF8".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("LC_MESSAGES".into(), "C".into()),
+        ("PGOPTIONS".into(), "-c standard_conforming_strings=on".into()),
+        ("PGCONNECT_TIMEOUT".into(), "15".into()),
+    ]);
+    if !password.is_empty() {
+        env.push(("PGPASSWORD".into(), password.to_string()));
+    }
+    env.extend(base.iter().cloned());
+    env
+}
+
+fn run_tool(program: &Path, args: &[String], password: &str) -> Result<(i32, String, String), String> {
+    let output = Command::new(program)
+        .args(args)
+        .envs(pg_env(password, &[]))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("无法启动 {}：{error}", program.display()))?;
+    let decode = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw).to_string();
+        if text.contains('\u{fffd}') {
+            encoding_rs::GBK.decode(raw).0.into_owned()
+        } else {
+            text
+        }
+    };
+    Ok((output.status.code().unwrap_or(1), decode(&output.stdout), decode(&output.stderr)))
+}
+
+fn psql_args(bin: &Path, host: &str, port: u16, user: &str, database: &str, sql: &str) -> Vec<String> {
+    vec![
+        bin.join("psql.exe").to_string_lossy().to_string(),
+        "--no-psqlrc".into(), "-w".into(), "-X".into(),
+        "-h".into(), host.into(), "-p".into(), port.to_string(), "-U".into(), user.into(), "-d".into(), database.into(),
+        "-v".into(), "ON_ERROR_STOP=1".into(), "-tA".into(), "-c".into(), sql.into(),
+    ]
+}
+
+fn pg_scalar(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str, sql: &str) -> Result<String, String> {
+    let args = psql_args(bin, host, port, user, database, sql);
+    let (code, out, err) = run_tool(Path::new(&args[0]), &args[1..], password)?;
+    if code != 0 {
+        return Err(if err.trim().is_empty() { out } else { err });
+    }
+    Ok(out.trim().to_string())
+}
+
+fn pg_quote_ident(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn pg_quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn pg_database_name(value: &str) -> Result<String, String> {
+    let name = value.trim_end_matches('\0');
+    if name.is_empty() || name != name.trim() {
+        return Err("数据库名为空或首尾含空白".into());
+    }
+    if name.len() > 63 || name.as_bytes().iter().any(|byte| *byte == 0) {
+        return Err("数据库名超过 63 字节或含 NUL 字符".into());
+    }
+    if name.contains('=') || name.to_ascii_lowercase().starts_with("postgresql://") || name.to_ascii_lowercase().starts_with("postgres://") {
+        return Err("数据库名含 = 或看起来像连接串".into());
+    }
+    Ok(name.to_string())
+}
+
+fn pg_archive_info(bin: &Path, path: &Path) -> Result<Value, String> {
+    let args = vec!["-l".to_string(), path.to_string_lossy().to_string()];
+    let (code, out, err) = run_tool(&bin.join("pg_restore.exe"), &args, "")?;
+    if code != 0 {
+        return Err(format!("pg_restore 读不了归档：{}", if err.trim().is_empty() { out } else { err }));
+    }
+    let mut info = serde_json::Map::new();
+    info.insert("ok".into(), Value::Bool(true));
+    info.insert("action".into(), "pg_describe".into());
+    info.insert("path".into(), path.to_string_lossy().to_string().into());
+    info.insert("size_mb".into(), json!((fs::metadata(path).map(|value| value.len()).unwrap_or(0) as f64 / 1048576.0 * 10.0).round() / 10.0));
+    info.insert("pg_bin".into(), bin.to_string_lossy().to_string().into());
+    for (key, name, numeric) in [
+        ("archive created at", "created_at", false),
+        ("dbname:", "source_db", false),
+        ("toc entries:", "toc_entries", true),
+        ("compression:", "compression", false),
+        ("dump version:", "dump_version", false),
+        ("format:", "format", false),
+        ("dumped from database version:", "source_version", false),
+        ("dumped by pg_dump version:", "pg_dump_version", false),
+    ] {
+        info.insert(name.into(), Value::String(String::new()));
+        if numeric {
+            info.insert(name.into(), Value::Null);
+        }
+        let line = out.lines().find(|line| line.trim_start_matches(';').trim_start().to_ascii_lowercase().starts_with(key));
+        if let Some(line) = line {
+            let text = line.trim_start_matches(';').trim_start();
+            let value = text[key.len()..].trim_start_matches(' ');
+            info.insert(name.into(), if numeric { value.trim().parse::<u64>().ok().map(Value::from).unwrap_or(Value::Null) } else { Value::String(value.to_string()) });
+        }
+    }
+    Ok(Value::Object(info))
+}
+
+fn pg_database_state(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str) -> Result<Option<Value>, String> {
+    let sql = format!("SELECT d.oid, pg_catalog.pg_get_userbyid(d.datdba), pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname)), (SELECT count(*) FROM pg_catalog.pg_stat_activity a WHERE a.datname = d.datname) FROM pg_catalog.pg_database d WHERE d.datname = {};", pg_quote_literal(database));
+    let row = pg_scalar(bin, host, port, user, password, "postgres", &sql)?;
+    if row.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = row.split('|');
+    Ok(Some(json!({
+        "oid": parts.next().and_then(|value| value.trim().parse::<u64>().ok()),
+        "database": database,
+        "owner": parts.next().unwrap_or("").trim(),
+        "size": parts.next().unwrap_or("").trim(),
+        "active_connections": parts.next().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0)
+    })))
+}
+
+fn pg_restore_command(_bin: &Path, host: &str, port: u16, user: &str, database: &str, jobs: u32, path: &Path) -> Vec<String> {
+    let mut args = vec![
+        "-h".into(), host.into(), "-p".into(), port.to_string(), "-U".into(), user.into(), "-d".into(), database.into(),
+        "--no-owner".into(), "--no-privileges".into(), "--verbose".into(),
+    ];
+    if jobs > 1 {
+        args.push("--jobs".into());
+        args.push(jobs.to_string());
+    }
+    args.push(path.to_string_lossy().to_string());
+    args
+}
+
+fn find_sqlcmd() -> Option<PathBuf> {
+    if let Ok(value) = env::var("DATAGETTOOL_SQLCMD") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(path) = env::var("PATH") {
+        for folder in path.split(';') {
+            let candidate = Path::new(folder).join("sqlcmd.exe");
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
-        None
-    });
-    let script = script.ok_or_else(|| AppError::internal("xml/instances/header/restore 暂需 Python 代理：找不到 datagettool_cli.py，请设置 DATAGETTOOL_PY_CLI"))?;
-    let python = env::var("DATAGETTOOL_PYTHON").unwrap_or_else(|_| {
-        ["C:\\Python314\\python.exe", "C:\\Python313\\python.exe", "C:\\Python312\\python.exe"]
-            .iter()
-            .find(|candidate| Path::new(candidate).is_file())
-            .map(|candidate| candidate.to_string())
-            .unwrap_or_else(|| "python".into())
-    });
-    let output = Command::new(&python)
-        .arg(&script)
-        .args(args)
-        .env("PYTHONUTF8", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .output()
-        .map_err(|error| AppError::internal(format!("启动 Python 代理失败：{error}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let message = if stderr.is_empty() { format!("Python 代理退出码：{:?}", output.status.code().unwrap_or_default()) } else { stderr };
-        return Err(AppError { code: "INTERNAL", message, exit_code: output.status.code().unwrap_or(5) as u8 });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
-    serde_json::from_str::<Value>(line).map_err(|error| AppError::internal(format!("Python 代理输出不是 JSON：{error}")))
+    let legacy = PathBuf::from(r"C:\Program Files\Microsoft SQL Server\100\Tools\Binn\SQLCMD.EXE");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    if let Ok(entries) = fs::read_dir(r"C:\Program Files\Microsoft SQL Server") {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(r"Tools\Binn\SQLCMD.EXE");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_sqlcmd(server: &str, auth: &str, user: &str, password: &str, statement: &str, timeout: u32) -> Result<(i32, String, String), String> {
+    let sqlcmd = find_sqlcmd().ok_or_else(|| "找不到 sqlcmd.exe（SQL Server 客户端工具）。安装 SQL Server 客户端工具，或设置 DATAGETTOOL_SQLCMD。".to_string())?;
+    let mut command = Command::new(&sqlcmd);
+    command.arg("-S").arg(if server.trim().is_empty() { "." } else { server.trim() });
+    command.arg("-b").arg("-h").arg("-1").arg("-W").arg("-l").arg(timeout.max(1).to_string());
+    if auth == "sql" {
+        command.arg("-U").arg(user);
+        command.env("SQLCMDPASSWORD", password);
+        command.env("SQLCMDUSER", user);
+    } else {
+        command.arg("-E");
+    }
+    command.arg("-Q").arg(statement);
+    command.stdin(std::process::Stdio::null());
+    let output = command.output().map_err(|error| format!("无法启动 sqlcmd：{error}"))?;
+    let decode = |raw: &[u8]| {
+        let text = String::from_utf8_lossy(raw).to_string();
+        if text.contains('\u{fffd}') { encoding_rs::GBK.decode(raw).0.into_owned() } else { text }
+    };
+    Ok((output.status.code().unwrap_or(1), decode(&output.stdout), decode(&output.stderr)))
+}
+
+fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
+    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
+    let path = require_file(&value, "BAK 文件")?;
+    let signature = read_signature(&path);
+    let format = signature.get("format").and_then(Value::as_str).unwrap_or(FORMAT_UNKNOWN).to_string();
+    let (version, code) = sql_version(&path);
+    let min = if format == FORMAT_MSSQLBAK { Some((16u8, 0u8)) } else { min_server(code) };
+    let instances = list_local_sql_instances();
+    let server = arg_value(args, "--server").unwrap_or_else(|| pick_sql_server(&instances, min));
+    let auth = arg_value(args, "--auth").unwrap_or_else(|| "windows".into());
+    let user = arg_value(args, "--user").unwrap_or_default();
+    let password = env::var(arg_value(args, "--password-env").unwrap_or_default()).unwrap_or_else(|_| arg_value(args, "--password").unwrap_or_default());
+    let timeout = arg_value(args, "--timeout").and_then(|value| value.parse::<u32>().ok()).unwrap_or(10);
+    let replace = args.iter().any(|arg| arg == "--replace");
+    let yes = args.iter().any(|arg| arg == "--yes");
+    let driver = pick_odbc_driver(&arg_value(args, "--driver").unwrap_or_default()).ok_or_else(|| AppError { code: "NO_ODBC_DRIVER", message: "未找到可用的 SQL Server ODBC 驱动，请安装「ODBC Driver 17/18 for SQL Server」。".into(), exit_code: 7 })?;
+    let connection_string = sql_connection_string(&driver, &server, &auth, &user, &password);
+    let environment = Environment::new().map_err(|error| AppError::internal(format!("初始化 ODBC 失败：{error}")))?;
+    let connection = environment.connect_with_connection_string(&connection_string, ConnectionOptions { login_timeout_sec: Some(timeout.max(1)), ..Default::default() }).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法连接 {server}：{error}"), exit_code: 6 })?;
+    let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
+    let header_rows = odbc_query(&connection, &format!("RESTORE HEADERONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE HEADERONLY 失败：{error}"), exit_code: 6 })?;
+    let Some(header) = header_rows.first() else {
+        return Err(AppError { code: "NO_BACKUPSET", message: "备份文件中没有可识别的备份集。".into(), exit_code: 6 });
+    };
+    let backup_type_text = row_text(header, "BackupTypeDescription").unwrap_or_else(|| row_text(header, "BackupType").unwrap_or_default());
+    let backup_type = row_text(header, "BackupType").unwrap_or_default();
+    if backup_type != "1" && !backup_type_text.eq_ignore_ascii_case("Database") {
+        return Err(AppError { code: "NOT_FULL_BACKUP", message: format!("备份类型是「{backup_type_text}」：工具只直接还原完整备份。"), exit_code: 2 });
+    }
+    if row_bool(header, "IsDamaged") {
+        return Err(AppError { code: "DAMAGED_BACKUP", message: "备份头带有 IsDamaged 标志，拒绝直接还原。".into(), exit_code: 2 });
+    }
+    if header.get("KeyAlgorithm").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) || header.get("EncryptorType").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) {
+        return Err(AppError { code: "ENCRYPTED_BACKUP", message: "加密备份需要先还原证书，工具不处理证书。".into(), exit_code: 2 });
+    }
+    let files = odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY 失败：{error}"), exit_code: 6 })?;
+    if files.is_empty() {
+        return Err(AppError { code: "INVALID_INPUT", message: "FILELISTONLY 没有返回文件列表，无法确定落点。".into(), exit_code: 2 });
+    }
+    let source_db = row_text(header, "DatabaseName").unwrap_or_else(|| path.file_stem().and_then(|value| value.to_str()).unwrap_or("RestoredDB").to_string());
+    let db = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty()).unwrap_or(source_db.clone());
+    if db.chars().count() > 128 || db.contains(']') {
+        return Err(AppError::input("目标数据库名不合法"));
+    }
+    let mut data_dir = arg_value(args, "--data-dir").unwrap_or_default();
+    let mut log_dir = arg_value(args, "--log-dir").unwrap_or_default();
+    if data_dir.is_empty() {
+        let defaults = odbc_query(&connection, "SELECT CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultDataPath')) AS DataPath, CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultLogPath')) AS LogPath", timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("读取实例默认目录失败：{error}"), exit_code: 6 })?;
+        if let Some(row) = defaults.first() {
+            data_dir = row_text(row, "DataPath").unwrap_or_default();
+            log_dir = row_text(row, "LogPath").unwrap_or_default();
+        }
+    }
+    if data_dir.trim().is_empty() {
+        return Err(AppError::input("无法确定实例默认数据目录，请指定 --data-dir（SQL Server 服务端路径）。"));
+    }
+    if log_dir.trim().is_empty() {
+        log_dir = data_dir.clone();
+    }
+    let existing_rows = odbc_query(&connection, &format!("SELECT name, state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询目标库失败：{error}"), exit_code: 6 })?;
+    let exists = !existing_rows.is_empty();
+    let mut moves = Vec::new();
+    for file in &files {
+        let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
+        let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
+        if logical.is_empty() {
+            continue;
+        }
+        let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
+        let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf");
+        let directory = if is_log { &log_dir } else { &data_dir };
+        let safe_db = db.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
+        let file_name = if is_log { format!("{safe_db}_log.ldf") } else { format!("{safe_db}.mdf") };
+        let target = format!("{}\\{}", directory.trim_end_matches(['\\', '/']), file_name);
+        moves.push((logical.to_string(), target));
+    }
+    if moves.is_empty() {
+        return Err(AppError::input("无法从备份文件生成 MOVE 目标。"));
+    }
+    let mut move_sql = Vec::new();
+    for (logical, target) in &moves {
+        move_sql.push(format!("MOVE {} TO {}", tsql_literal(logical), tsql_literal(target)));
+    }
+    let mut with_clause = move_sql.join(",\n     ");
+    if replace {
+        with_clause.push_str(",\n     REPLACE");
+    }
+    with_clause.push_str(",\n     STATS = 10;");
+    let statement = format!("RESTORE DATABASE [{}]\nFROM {disk}\nWITH\n     {with_clause}", db.replace(']', "]]"));
+    let plan = json!({
+        "ok": true,
+        "action": "restore_plan",
+        "executed": false,
+        "path": path.to_string_lossy(),
+        "server": server,
+        "database": db,
+        "source_database": source_db,
+        "backup_type": backup_type_text,
+        "backup_start": row_text(header, "BackupStartDate"),
+        "version": version,
+        "version_code": code,
+        "data_dir": data_dir,
+        "log_dir": log_dir,
+        "exists": exists,
+        "existing": existing_rows,
+        "replace": replace && exists,
+        "files": moves.iter().map(|(logical, target)| json!({"logical": logical, "target": target})).collect::<Vec<_>>(),
+        "statement": statement,
+        "warnings": if exists && !replace { vec![format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")] } else { Vec::new() }
+    });
+    if !yes {
+        return Ok(plan);
+    }
+    if exists && !replace {
+        return Err(AppError { code: "DB_EXISTS", message: format!("目标库 {db} 已存在；如确认覆盖请加 --replace。"), exit_code: 2 });
+    }
+    let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, &statement, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
+    if code != 0 {
+        return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("RESTORE DATABASE 失败（sqlcmd 退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 6 });
+    }
+    let state = odbc_query(&connection, &format!("SELECT state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("核对目标库状态失败：{error}"), exit_code: 6 })?;
+    let final_state = state.first().and_then(|row| row.get("state_desc")).cloned().unwrap_or(Value::Null);
+    if final_state.as_str() != Some("ONLINE") {
+        return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: format!("RESTORE 已执行但目标库未 ONLINE（当前：{final_state}）。"), exit_code: 6 });
+    }
+    let mut result = plan;
+    result["executed"] = Value::Bool(true);
+    result["action"] = Value::String("restore".into());
+    result["state"] = final_state;
+    Ok(result)
+}
+
+fn command_restore(args: &[String]) -> AppResult<Value> {
+    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
+    let path = require_file(&value, "备份文件")?;
+    if !is_pg_archive(&path) {
+        return command_sqlserver_restore(args);
+    }
+    let host = arg_value(args, "--host").unwrap_or_else(|| "localhost".into());
+    let port = arg_value(args, "--port").and_then(|value| value.parse::<u16>().ok()).unwrap_or(5432);
+    let user = arg_value(args, "--user").unwrap_or_else(|| "postgres".into());
+    let password = env::var(arg_value(args, "--password-env").unwrap_or_default()).unwrap_or_else(|_| arg_value(args, "--password").unwrap_or_default());
+    let jobs = arg_value(args, "--jobs").and_then(|value| value.parse::<u32>().ok()).unwrap_or(1).max(1);
+    let replace = args.iter().any(|arg| arg == "--replace");
+    let yes = args.iter().any(|arg| arg == "--yes");
+    let explicit_bin = arg_value(args, "--pg-bin").unwrap_or_default();
+    let probe_bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具 psql / pg_restore。".into(), exit_code: 2 })?;
+    let version_row = pg_scalar(&probe_bin, &host, port, &user, &password, "postgres", "SELECT current_setting('server_version'), current_setting('server_version_num')::int / 10000;").map_err(|error| AppError { code: "PG_CONNECT_FAILED", message: format!("无法连接 PostgreSQL {host}:{port}：{error}"), exit_code: 2 })?;
+    let mut parts = version_row.splitn(2, '|');
+    let server_version = parts.next().unwrap_or("").trim().to_string();
+    let server_major = parts.next().and_then(|value| value.trim().parse::<u8>().ok()).unwrap_or_else(|| server_version.split('.').next().and_then(|value| value.parse::<u8>().ok()).unwrap_or(0));
+    let bin = find_pg_bin(&explicit_bin, server_major).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到与服务器版本匹配的 PostgreSQL 客户端工具。".into(), exit_code: 2 })?;
+    let archive = pg_archive_info(&bin, &path).map_err(|error| AppError { code: "PG_ARCHIVE_UNREADABLE", message: error, exit_code: 2 })?;
+    let archive_db = archive.get("source_db").and_then(Value::as_str).unwrap_or("");
+    let db_name = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if archive_db.is_empty() { path.file_stem().and_then(|value| value.to_str()).unwrap_or("restored").to_string() } else { archive_db.to_string() });
+    let database = pg_database_name(&db_name).map_err(|error| AppError::input(format!("数据库名不合法：{error}")))?;
+    let existing = pg_database_state(&bin, &host, port, &user, &password, &database).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error, exit_code: 2 })?;
+    let command = pg_restore_command(&bin, &host, port, &user, &database, jobs, &path);
+    let mut warnings = Vec::new();
+    if let Some(version) = archive.get("source_version").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        if version.split('.').next().and_then(|value| value.parse::<u8>().ok()).map(|value| value != server_major).unwrap_or(false) {
+            warnings.push(format!("跨版本还原：来源 PostgreSQL {version} → 目标 {server_version}，个别对象若报错见日志。"));
+        }
+    }
+    warnings.push("归档里的属主和权限不迁移（--no-owner --no-privileges）：所有对象归执行还原的用户所有。".into());
+    if existing.is_some() && !replace {
+        warnings.push(format!("目标库 {database} 已存在：未授权覆盖，执行时会中止。"));
+    }
+    let plan = json!({
+        "ok": true,
+        "action": "pg_restore_plan",
+        "executed": false,
+        "path": path.to_string_lossy(),
+        "database": database,
+        "host": host,
+        "port": port,
+        "user": user,
+        "server_version": server_version,
+        "server_major": server_major,
+        "exists": existing.is_some(),
+        "existing": existing.clone(),
+        "replace": replace && existing.is_some(),
+        "jobs": jobs,
+        "pg_bin": bin.to_string_lossy(),
+        "archive": archive,
+        "backup": {
+            "size": fs::metadata(&path).map(|value| value.len()).unwrap_or(0),
+            "source_db": archive_db,
+            "created_at": archive.get("created_at").cloned().unwrap_or(Value::Null),
+            "toc_entries": archive.get("toc_entries").cloned().unwrap_or(Value::Null),
+            "dump_version": archive.get("dump_version").cloned().unwrap_or(Value::Null)
+        },
+        "warnings": warnings,
+        "command": std::iter::once(bin.join("pg_restore.exe").to_string_lossy().to_string()).chain(command.iter().cloned()).collect::<Vec<_>>(),
+        "statement": format!("{} {}", bin.join("pg_restore.exe").display(), command.join(" "))
+    });
+    if !yes {
+        return Ok(plan);
+    }
+    if existing.is_some() && !replace {
+        return Err(AppError { code: "PG_DATABASE_EXISTS", message: format!("目标库 {database} 已存在；如确认覆盖请加 --replace。"), exit_code: 2 });
+    }
+    let psql = bin.join("psql.exe");
+    if existing.is_some() {
+        let sql = format!("DROP DATABASE {} WITH (FORCE);", pg_quote_ident(&database));
+        let args = psql_args(&bin, &host, port, &user, "postgres", &sql);
+        let (code, out, err) = run_tool(&psql, &args[1..], &password).map_err(|error| AppError::internal(error))?;
+        if code != 0 {
+            return Err(AppError { code: "PG_RESTORE_FAILED", message: format!("删除旧库失败：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+        }
+    }
+    let create_sql = format!("CREATE DATABASE {} TEMPLATE template0;", pg_quote_ident(&database));
+    let create_args = psql_args(&bin, &host, port, &user, "postgres", &create_sql);
+    let (code, out, err) = run_tool(&psql, &create_args[1..], &password).map_err(|error| AppError::internal(error))?;
+    if code != 0 {
+        return Err(AppError { code: "PG_CREATE_DB_FAILED", message: format!("创建目标库失败：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+    }
+    let restore_args = pg_restore_command(&bin, &host, port, &user, &database, jobs, &path);
+    let (code, out, err) = run_tool(&bin.join("pg_restore.exe"), &restore_args, &password).map_err(|error| AppError::internal(error))?;
+    if code != 0 {
+        return Err(AppError { code: "PG_RESTORE_FAILED", message: format!("pg_restore 失败（退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+    }
+    let mut result = plan;
+    result["executed"] = Value::Bool(true);
+    result["action"] = Value::String("pg_restore".into());
+    result["ok"] = Value::Bool(true);
+    if !out.trim().is_empty() {
+        result["output"] = Value::String(out.trim().chars().take(4000).collect::<String>());
+    }
+    Ok(result)
 }

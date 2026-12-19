@@ -3,26 +3,32 @@
 一个 Windows 桌面小工具（Python + Tkinter 图形界面），用于处理数据备份与导出文件的常用前置工作。
 **单一版本，不再区分 stable / beta**：业务逻辑全部在 `datagettool_core.py`，`DataGetTool.py` 只是界面。
 
-## Rust sidecar（迁移进行中）
+## Rust 桌面版（迁移中）
 
-工具箱正在按 Tauri/Rust 路线迁移，DataGetTool 先提供一个 Rust CLI 子项目：
+DataGetTool 正在从 Python + Tkinter 桌面版迁移到 Tauri/Rust 桌面版，目录结构：
 
 ```text
 rust/
   Cargo.toml
   src/main.rs
   tests/cli.rs
+desktop/
+  src-tauri/
+  ui/
 ```
 
-已用 Rust 实现：
+Rust 实现已覆盖：
 
-- `.bak` 诊断：MTF/MSSQLBAK 文件头、SQL Server 内部版本、备份类型、疑似加密统计；
-- TAR 安全解包（.tar/.tar.gz/.tgz）并查找 `.dump`；
-- `.ba_` 解压（gzip/7z）并补 `.bak` 后缀；
-- XML 编码检查/转换、超大 XML 拆分与配套文件复制；
-- SQL Server 本机实例发现与备份兼容性判断。
+- `.bak` 诊断、TAR/`.ba_` 解包、XML 处理、SQL Server 实例发现；
+- SQL Server 备份头（ODBC）；
+- SQL Server `.bak` 还原（`sqlcmd.exe`）；
+- PostgreSQL `.dump` 还原（`psql.exe` / `pg_restore.exe`）。
 
-`header`、`restore` 暂时代理原 Python CLI，保持现有 JSON 契约。说明见 [rust/README.md](rust/README.md)。
+已实际验证：
+- SQL Server 2022 还原 `UFDATA.bak` 到测试库（ONLINE，711 张表）；
+- PostgreSQL 18.4 还原 566MB `.dump` 到测试库（约 3.7GB、38827 张表）。
+
+运行时依赖：SQL Server `restore` 需要 `sqlcmd.exe`，PostgreSQL `restore` 需要 `psql.exe` / `pg_restore.exe`。说明见 [rust/README.md](rust/README.md)。
 
 构建：
 
@@ -32,7 +38,7 @@ cargo test
 cargo build --release
 ```
 
-桌面版迁移壳（Tauri）在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml` 文件并调用 Rust sidecar，安装包约 2.5MB；`header` / `restore` 仍需 Python 代理。完整 SQL Server/PostgreSQL 还原界面下一阶段补齐。
+Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头和数据库还原；安装包约 2.6MB。完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
 
 
 ## 功能
@@ -113,31 +119,6 @@ python -m PyInstaller DataGetTool.spec      # 产物：dist/DataGetTool.exe（�
 - `pyodbc`：读取备份头功能所需（打包必须；运行时缺 ODBC 驱动会提示）
 - `py7zr`：可选，仅处理 7z 格式的 `.ba_` 文件时需要
 - 测试：`python -m pytest -q`（不依赖真实 SQL Server / PostgreSQL，ODBC 和外部命令都用假对象模拟；个别界面用例需要能创建 Tk 窗口，创建不了时自动跳过）
-
-## CLI sidecar（工具箱接入）
-
-独立核心：`datagettool_core.py`；JSON 命令行：`datagettool_cli.py`。所有输出都是一行 JSON，退出码 0 = 成功、1 = 失败。
-
-```powershell
-python datagettool_cli.py inspect   --path backup.bak              # 格式 / 版本 / 兼容实例 / 可执行 SQL
-python datagettool_cli.py instances [--path backup.bak]            # 本机实例，可同时判断谁能读该备份
-python datagettool_cli.py header    --path backup.bak --server .\MSSQLSERVER22 `
-                                    --auth sql --user sa --password-env SA_PWD `
-                                    --script-out restore.sql --data-dir D:\MSSQL\Data
-python datagettool_cli.py restore  --path backup.bak --server .\MSSQLSERVER22            # 只出方案，不改动任何东西
-python datagettool_cli.py restore  --path backup.bak --server .\MSSQLSERVER22 --yes      # 确认执行；--replace 才允许覆盖同名库
-python datagettool_cli.py restore  --path backup.dump --db-name restored --yes --progress   # pg_dump 归档 → PostgreSQL（同一条命令，按文件头识别）
-python datagettool_cli.py tar       --path backup.tar --out .\out   # --out 可选：默认输出到输入文件所在目录
-python datagettool_cli.py ba        --path backup.ba_ --out .\out
-python datagettool_cli.py xml       --path data.xml
-```
-
-`header` 不指定 `--server` 时自动选用本机第一个兼容且在运行的实例；失败时返回
-`{"ok": false, "error": {"code", "message", "native_code", "sqlstate", ...}}`，`message` 已是中文可操作提示。
-
-`restore` 不加 `--yes` 时只返回方案（`executed: false`，退出码 0），加了才执行；`--progress` 把进度写到 stderr（stdout 仍只有一行 JSON），`--db-name` / `--data-dir` / `--log-dir` 可改库名和落点。
-
-`.dump` 走 PostgreSQL：`--host` / `--port` / `--user` 指定连接，密码用 `--password-env`（或事先设好环境变量 `PGPASSWORD`），`--jobs` 开并行，`--pg-bin` 指定客户端工具目录；`--user` / `--db-name` / `--replace` / `--yes` / `--progress` 与 `.bak` 用法相同。
 
 ## 许可证
 

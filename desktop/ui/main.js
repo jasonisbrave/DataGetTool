@@ -8,17 +8,23 @@ function detect(path) {
   if (lower.endsWith(".bak")) return "inspect";
   if (lower.endsWith(".ba_")) return "ba";
   if (lower.endsWith(".xml")) return "xml";
+  if (lower.endsWith(".dump")) return "dump";
   return "";
 }
 
 function render() {
-  const labels = { inspect: "BAK 诊断", tar: "TAR 解包", ba: "BA_ 解压", xml: "XML 检查/拆分" };
+  const labels = { inspect: "BAK 诊断", tar: "TAR 解包", ba: "BA_ 解压", xml: "XML 检查/拆分", dump: "PostgreSQL 归档还原" };
   $("input").value = state.path;
   $("output").value = state.out;
   $("action").textContent = state.action ? `操作：${labels[state.action] || state.action}` : "未选择文件";
   $("output").disabled = !(state.action === "tar" || state.action === "ba");
   $("pick-output").disabled = !(state.action === "tar" || state.action === "ba");
-  $("run").disabled = state.running || !state.path || !state.action;
+  $("run").disabled = state.running || !state.path || !state.action || state.action === "dump";
+  $("header-panel").style.display = state.action === "inspect" ? "block" : "none";
+  $("run-header").disabled = state.running || !state.path || state.action !== "inspect";
+  $("restore-panel").style.display = state.action === "inspect" || state.action === "dump" ? "block" : "none";
+  $("restore-plan").disabled = state.running || !state.path;
+  $("restore-execute").disabled = state.running || !state.path;
 }
 
 async function pickFile() {
@@ -68,6 +74,100 @@ async function run() {
   }
 }
 
+async function runHeader() {
+  if (state.running || state.action !== "inspect") return;
+  state.running = true;
+  $("status").textContent = "读取备份头";
+  render();
+  try {
+    const raw = await invoke("run_header", {
+      path: state.path,
+      server: $("server").value,
+      auth: $("auth").value,
+      user: $("user").value,
+      password: $("password").value,
+      dbName: $("db-name").value,
+      dataDir: $("data-dir").value,
+      logDir: $("log-dir").value,
+    });
+    const result = JSON.parse(raw);
+    const summary = result.summary || {};
+    const lines = [
+      `数据库：${summary.database || "未知"}`,
+      `备份类型：${summary.backup_type || "未知"}`,
+      `来源服务器：${summary.server || "未知"}`,
+      `备份时间：${summary.backup_start || "未知"}`,
+      `软件版本：${summary.software || "未知"}`,
+      `文件数：${(result.files || []).length}`,
+    ];
+    $("result").textContent = lines.join("\n");
+    $("extra").innerHTML = "";
+    if (result.script_text) {
+      const block = document.createElement("pre");
+      block.className = "plain";
+      block.textContent = `\n${result.script_text}`;
+      $("extra").appendChild(block);
+    }
+    $("status").textContent = "完成";
+  } catch (error) {
+    $("result").textContent = String(error);
+    $("status").textContent = "失败";
+  } finally {
+    state.running = false;
+    render();
+  }
+}
+
+async function runRestore(yes) {
+  if (state.running || !state.path) return;
+  if (yes && !confirm("确认执行数据库还原？\n目标库不存在会新建；勾选覆盖会删除/覆盖同名库。此操作不可撤销。")) return;
+  state.running = true;
+  $("status").textContent = yes ? "执行还原" : "生成方案";
+  render();
+  try {
+    const raw = await invoke("run_restore", {
+      path: state.path,
+      server: $("server").value,
+      auth: $("auth").value,
+      user: $("user").value,
+      password: $("password").value,
+      host: $("pg-host").value,
+      port: $("pg-port").value,
+      dbName: $("restore-db").value,
+      dataDir: $("data-dir").value,
+      logDir: $("log-dir").value,
+      pgBin: $("pg-bin").value,
+      replace: $("restore-replace").checked,
+      yes,
+    });
+    const result = JSON.parse(raw);
+    const lines = [
+      `目标库：${result.database || "未知"}`,
+      `已执行：${result.executed ? "是" : "否"}`,
+      `目标库已存在：${result.exists ? "是" : "否"}`,
+      `服务端：${result.server_version || result.server_product || result.server || "未知"}`,
+    ];
+    if (result.state) lines.push(`状态：${typeof result.state === "string" ? result.state : (result.state.state_desc || result.state)}`);
+    if (result.warnings && result.warnings.length) lines.push(`提示：\n${result.warnings.join("\n")}`);
+    if (result.statement) lines.push(`\n${result.statement}`);
+    $("result").textContent = lines.join("\n");
+    $("extra").innerHTML = "";
+    if (result.archive && result.archive.action) {
+      const archive = document.createElement("pre");
+      archive.className = "plain";
+      archive.textContent = `\n归档：${JSON.stringify(result.archive, null, 2)}`;
+      $("extra").appendChild(archive);
+    }
+    $("status").textContent = "完成";
+  } catch (error) {
+    $("result").textContent = String(error);
+    $("status").textContent = "失败";
+  } finally {
+    state.running = false;
+    render();
+  }
+}
+
 async function showInstances() {
   $("status").textContent = "读取实例";
   try {
@@ -86,5 +186,8 @@ async function showInstances() {
 $("pick-input").addEventListener("click", pickFile);
 $("pick-output").addEventListener("click", pickOutput);
 $("run").addEventListener("click", run);
+$("run-header").addEventListener("click", runHeader);
+$("restore-plan").addEventListener("click", () => runRestore(false));
+$("restore-execute").addEventListener("click", () => runRestore(true));
 $("instances").addEventListener("click", showInstances);
 render();

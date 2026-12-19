@@ -1,6 +1,6 @@
-# DataGetTool Rust sidecar（第一阶段）
+# DataGetTool Rust sidecar
 
-目标：保留现有 Python GUI 和 JSON CLI 契约，先迁移 **文件处理类** 命令到 Rust，后续再迁数据库还原。
+目标：保留现有 Python GUI 和 JSON CLI 契约，把 CLI sidecar 迁移到 Rust；数据库还原依赖本机客户端工具，不再代理 Python。
 
 ## 已实现
 
@@ -8,6 +8,10 @@
 inspect  --path X.bak
 tar      --path X.tar|.tar.gz|.tgz [--out DIR]
 ba       --path X.ba_ [--out DIR]   # gzip / 7z
+xml      --path X.xml
+instances [--path X.bak]
+header   --path X.bak [SQL 连接参数]
+restore  --path X.bak|X.dump [连接参数] [--yes]
 ```
 
 - `inspect`：`.bak` 文件头、MTF 内部版本、备份类型、MSSQLBAK 加密统计判断；
@@ -15,21 +19,17 @@ ba       --path X.ba_ [--out DIR]   # gzip / 7z
 - `ba`：gzip / 7z 解压，产物自动补 `.bak`；
 - `xml`：批量检查/转换 UTF-8（GB18030/Big5/UTF-16），超过 100MB 拆分并复制 `公共档案.xml`；
 - `instances`：从 Windows 注册表列出本机 SQL Server 实例、服务状态，并判断 `--path` 备份的兼容实例；
+- `header`：通过 ODBC 连接 SQL Server，执行 `RESTORE HEADERONLY` / `FILELISTONLY`，输出备份摘要、文件列表并生成还原脚本；
+- `restore`：SQL Server `.bak` 通过 `sqlcmd.exe` 执行还原；PostgreSQL `.dump` 通过 `psql.exe` / `pg_restore.exe` 建库并还原；
 - 输出仍是单行 JSON，退出码 `0` 成功，非 0 失败。
 
-## 暂仍代理 Python
+## 运行时依赖
 
-```text
-header
-restore
-```
+- SQL Server `header`：本机 ODBC Driver 17/18；
+- SQL Server `restore`：本机 `sqlcmd.exe`（可通过 `DATAGETTOOL_SQLCMD` 指定）；
+- PostgreSQL `restore`：本机 `psql.exe` / `pg_restore.exe`（可用 `--pg-bin` 指定）。
 
-这些命令通过 `datagettool_cli.py` 代理，保持工具箱现有行为。  
-代理查找顺序：
-
-1. `DATAGETTOOL_PY_CLI` 指定的脚本；
-2. 从当前可执行文件向上查找 `datagettool_cli.py`；
-3. Python 命令用 `DATAGETTOOL_PYTHON` 指定，缺省 `python`。
+不再需要 `datagettool_cli.py` 作为代理。
 
 ## 构建与测试
 
@@ -58,6 +58,6 @@ $env:AUDIT_TOOLBOX_DATAGETTOOL_BIN = "D:\Code\Projects\DataGetTool\rust\target\r
 
 ## 下一阶段
 
-- Rust 实现 SQL Server 备份头（`header`）与还原（`restore`）；
-- Rust 实现 PostgreSQL 归档还原；
-- 确认 CLI 契约完全一致后，再替换工具箱默认 DataGetTool sidecar。
+- 确认 CLI 契约完全一致后，替换工具箱默认 DataGetTool sidecar；
+- Tauri 桌面版继续补齐还原记录管理、覆盖策略与异常清理；
+- 最终移除 Python GUI 与 Python 运行依赖。

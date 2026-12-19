@@ -2,12 +2,16 @@
 
 ## 当前功能
 
-- 选择 `.bak` / `.tar` / `.tar.gz` / `.tgz` / `.ba_` / `.xml`；
+- 选择 `.bak` / `.tar` / `.tar.gz` / `.tgz` / `.ba_` / `.xml` / `.dump`；
 - 自动调用 Rust CLI sidecar 执行诊断/解包/转换/拆分；
 - 查看本机 SQL Server 实例；
-- 结果区展示日志和 `.bak` 可执行 SQL 模板。
+- SQL Server 读取备份头并生成还原脚本；
+- PostgreSQL / SQL Server 生成还原方案、确认后执行还原；
+- 结果区展示日志、方案和 SQL 脚本。
 
-当前 `header` / `restore` 仍通过 Rust CLI 代理 Python 命令，桌面版暂未放数据库还原界面。
+`restore` 已接入 Rust 实现：SQL Server 执行依赖 `sqlcmd.exe`，PostgreSQL 依赖 `psql.exe` / `pg_restore.exe`。已实际验证：
+- SQL Server 2022 还原 `UFDATA.bak` 到测试库；
+- PostgreSQL 18.4 还原 566MB `.dump` 到测试库。
 
 ## 构建
 

@@ -40,7 +40,7 @@ fn run_cli(app: &tauri::AppHandle, args: &[String]) -> Result<String, String> {
 #[tauri::command]
 fn pick_file() -> Option<String> {
     rfd::FileDialog::new()
-        .add_filter("DataGetTool", &["bak", "tar", "gz", "tgz", "ba_", "xml"])
+        .add_filter("DataGetTool", &["bak", "tar", "gz", "tgz", "ba_", "xml", "dump"])
         .pick_file()
         .map(|path| path.to_string_lossy().to_string())
 }
@@ -68,6 +68,137 @@ fn run_action(app: tauri::AppHandle, action: String, path: String, out: Option<S
     run_cli(&app, &args)
 }
 
+fn run_cli_with_env(app: &tauri::AppHandle, args: &[String], envs: &[(&str, &str)]) -> Result<String, String> {
+    let cli = cli_exe(app);
+    if !cli.is_file() {
+        return Err(format!("找不到 datagettool sidecar：{}", cli.display()));
+    }
+    let mut command = Command::new(&cli);
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().map_err(|error| format!("启动 sidecar 失败：{error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stdout.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() { format!("sidecar 退出码：{:?}", output.status.code()) } else { detail });
+    }
+    Ok(stdout)
+}
+
+#[tauri::command]
+fn run_header(
+    app: tauri::AppHandle,
+    path: String,
+    server: String,
+    auth: String,
+    user: String,
+    password: String,
+    db_name: String,
+    data_dir: String,
+    log_dir: String,
+) -> Result<String, String> {
+    let mut args = vec!["header".to_string(), "--path".to_string(), path];
+    if !server.trim().is_empty() {
+        args.push("--server".to_string());
+        args.push(server.trim().to_string());
+    }
+    args.push("--auth".to_string());
+    args.push(if auth == "sql" { "sql".to_string() } else { "windows".to_string() });
+    if !user.trim().is_empty() {
+        args.push("--user".to_string());
+        args.push(user.trim().to_string());
+    }
+    if !db_name.trim().is_empty() {
+        args.push("--db-name".to_string());
+        args.push(db_name.trim().to_string());
+    }
+    if !data_dir.trim().is_empty() {
+        args.push("--data-dir".to_string());
+        args.push(data_dir.trim().to_string());
+    }
+    if !log_dir.trim().is_empty() {
+        args.push("--log-dir".to_string());
+        args.push(log_dir.trim().to_string());
+    }
+    if !password.is_empty() {
+        args.push("--password-env".to_string());
+        args.push("DATAGETTOOL_HEADER_PASSWORD".to_string());
+        return run_cli_with_env(&app, &args, &[("DATAGETTOOL_HEADER_PASSWORD", &password)]);
+    }
+    run_cli(&app, &args)
+}
+
+#[tauri::command]
+fn run_restore(
+    app: tauri::AppHandle,
+    path: String,
+    server: String,
+    auth: String,
+    user: String,
+    password: String,
+    host: String,
+    port: String,
+    db_name: String,
+    data_dir: String,
+    log_dir: String,
+    pg_bin: String,
+    replace: bool,
+    yes: bool,
+) -> Result<String, String> {
+    let is_pg = std::fs::read(&path).map(|bytes| bytes.starts_with(b"PGDMP")).unwrap_or(false);
+    let mut args = vec!["restore".to_string(), "--path".to_string(), path];
+    if is_pg {
+        args.push("--host".to_string());
+        args.push(if host.trim().is_empty() { "localhost".to_string() } else { host.trim().to_string() });
+        if !port.trim().is_empty() {
+            args.push("--port".to_string());
+            args.push(port.trim().to_string());
+        }
+        if !pg_bin.trim().is_empty() {
+            args.push("--pg-bin".to_string());
+            args.push(pg_bin.trim().to_string());
+        }
+    } else {
+        if !server.trim().is_empty() {
+            args.push("--server".to_string());
+            args.push(server.trim().to_string());
+        }
+        args.push("--auth".to_string());
+        args.push(if auth == "sql" { "sql".to_string() } else { "windows".to_string() });
+        if !data_dir.trim().is_empty() {
+            args.push("--data-dir".to_string());
+            args.push(data_dir.trim().to_string());
+        }
+        if !log_dir.trim().is_empty() {
+            args.push("--log-dir".to_string());
+            args.push(log_dir.trim().to_string());
+        }
+    }
+    if !user.trim().is_empty() {
+        args.push("--user".to_string());
+        args.push(user.trim().to_string());
+    }
+    if !db_name.trim().is_empty() {
+        args.push("--db-name".to_string());
+        args.push(db_name.trim().to_string());
+    }
+    if replace {
+        args.push("--replace".to_string());
+    }
+    if yes {
+        args.push("--yes".to_string());
+    }
+    if !password.is_empty() {
+        args.push("--password-env".to_string());
+        args.push("DATAGETTOOL_RESTORE_PASSWORD".to_string());
+        return run_cli_with_env(&app, &args, &[("DATAGETTOOL_RESTORE_PASSWORD", &password)]);
+    }
+    run_cli(&app, &args)
+}
+
 #[tauri::command]
 fn run_instances(app: tauri::AppHandle) -> Result<String, String> {
     run_cli(&app, &["instances".to_string()])
@@ -75,7 +206,7 @@ fn run_instances(app: tauri::AppHandle) -> Result<String, String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pick_file, pick_output, run_action, run_instances])
+        .invoke_handler(tauri::generate_handler![pick_file, pick_output, run_action, run_instances, run_header, run_restore])
         .run(tauri::generate_context!())
         .expect("error while running DataGetTool");
 }

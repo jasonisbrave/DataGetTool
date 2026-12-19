@@ -27,6 +27,37 @@
         <button id="run" class="primary" disabled>执行</button>
         <button id="instances">查看 SQL Server 实例</button>
       </div>
+      <details id="header-panel" class="header-panel">
+        <summary>SQL Server：读取备份头并生成还原脚本</summary>
+        <div class="grid">
+          <label>实例</label><input id="server" placeholder="留空自动选择兼容实例，如 .\MSSQLSERVER22" />
+          <label>认证</label>
+          <select id="auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
+          <label>用户名</label><input id="user" placeholder="SQL Server 登录时填写" />
+          <label>密码</label><input id="password" type="password" placeholder="SQL Server 登录时填写，不保存" />
+          <label>目标库名</label><input id="db-name" placeholder="默认取备份头中的数据库名" />
+          <label>数据目录</label><input id="data-dir" placeholder="可选，SQL Server 服务端路径" />
+          <label>日志目录</label><input id="log-dir" placeholder="可选，SQL Server 服务端路径" />
+        </div>
+        <div class="actions"><button id="run-header" disabled>读取备份头</button></div>
+      </details>
+      <details id="restore-panel" class="header-panel">
+        <summary>还原数据库（先方案，后确认执行）</summary>
+        <div class="grid">
+          <label>目标库名</label><input id="restore-db" placeholder="默认取备份/归档中的数据库名" />
+          <label>PG 主机</label><input id="pg-host" value="localhost" />
+          <label>PG 端口</label><input id="pg-port" value="5432" />
+          <label>PG 用户名</label><input id="pg-user" value="postgres" />
+          <label>PG 密码</label><input id="pg-password" type="password" placeholder="PostgreSQL 密码，不保存" />
+          <label>PG bin 目录</label><input id="pg-bin" placeholder="留空自动查找 PostgreSQL 安装目录" />
+          <label>SQL Server 凭据</label><span class="hint">使用上方「读取备份头」面板中的实例、认证、用户名和密码</span>
+          <label>覆盖选项</label><label class="check"><input id="restore-replace" type="checkbox" /> 允许覆盖同名数据库（危险）</label>
+        </div>
+        <div class="actions">
+          <button id="restore-plan">生成还原方案</button>
+          <button id="restore-execute" class="danger">确认执行还原</button>
+        </div>
+      </details>
     </section>
     <section class="card">
       <div class="result-head"><strong>结果</strong><span id="status">就绪</span></div>

@@ -12,6 +12,9 @@ input { flex: 1; border: 1px solid var(--line); border-radius: 7px; padding: 9px
 button { border: 1px solid var(--line); background: #fff; border-radius: 7px; padding: 9px 13px; cursor: pointer; font-family: inherit; }
 button:hover { border-color: var(--brand); }
 button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+button.danger { background: #b42318; border-color: #b42318; color: #fff; }
+.check { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+.check input { flex: 0 0 auto; }
 button:disabled { opacity: .45; cursor: not-allowed; }
 .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 .actions { display: flex; gap: 8px; margin-top: 14px; }
@@ -19,3 +22,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #status { color: var(--muted); font-size: 12px; }
 pre { margin: 0; padding: 12px; background: #101827; color: #e6edf7; border-radius: 8px; white-space: pre-wrap; word-break: break-word; min-height: 180px; font: 12px/1.55 Consolas, "Microsoft YaHei", monospace; }
 pre.plain { background: #f1f4f9; color: #172033; }
+.header-panel { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+.header-panel summary { cursor: pointer; color: var(--brand); font-size: 13px; font-weight: 600; }
+.grid { display: grid; grid-template-columns: 100px 1fr; gap: 8px 10px; align-items: center; margin-top: 12px; }
+.grid label { margin: 0; }
+.grid input, .grid select { border: 1px solid var(--line); border-radius: 7px; padding: 8px 9px; font: inherit; font-size: 13px; }
