@@ -1,35 +1,112 @@
 # DataGetTool
 
-Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理，0.2.2 将 SQL Server 设置与还原记录分区置于顶部，0.2.3 将界面整理为「文件处理」「SQL Server / PostgreSQL 设置」「还原记录 / 清理」三个区块，仅提供免安装便携版；0.2.4 将 .bak / .ba_ 的「读取备份头」「还原数据库」改为流程中的弹框询问，还原记录支持复选框批量处理，并恢复文件拖入窗口或程序图标自动处理；0.2.5 将设置与还原记录改存到解压后的 rust 文件夹，并支持多年度账套备份（如 .ba_ 解出的 UFDATA.bak）按备份集逐年度还原为多个数据库。同时保留 Python + Tkinter 旧版作为兼容入口。
+Windows 数据库备份处理桌面工具（Rust + Tauri 便携版）。当前版本：0.2.5。
 
-## Tauri/Rust 桌面版（0.2.0）
+## 下载与运行
 
-DataGetTool 正在从 Python + Tkinter 桌面版迁移到 Tauri/Rust 桌面版，目录结构：
+仅提供免安装便携版，不提供安装包。
+
+- 最新版下载：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)
+- 下载 `DataGetTool-0.2.5-portable.zip`，解压后双击 `DataGetTool.exe` 运行；界面顶部会显示当前版本号。
+
+解压后的目录结构：
 
 ```text
-rust/
-  Cargo.toml
-  src/main.rs
-  tests/cli.rs
-desktop/
-  src-tauri/
-  ui/
+DataGetTool.exe
+rust\
+  datagettool.exe
+  DataGetTool-settings.json   # 设置（不含密码），运行后生成
+  DataGetTool-restored.json   # 还原记录，还原成功后生成
+使用说明.txt
 ```
 
-Rust 实现已覆盖：
+设置和还原记录都保存在解压后的 `rust\` 文件夹内，删除整个解压文件夹即可清理程序和运行时数据残留。旧版本放在 `%LOCALAPPDATA%\DataGetTool` 下的记录/设置会在首次读取时自动迁移并删除旧文件。
 
-- `.bak` 诊断、TAR/`.ba_` 解包、XML 处理、SQL Server 实例发现；
-- SQL Server 备份头（ODBC）；
-- SQL Server `.bak` 还原（`sqlcmd.exe`）；
-- PostgreSQL `.dump` 还原（`psql.exe` / `pg_restore.exe`）。
+运行要求：Windows 10/11，系统已安装 WebView2。数据库功能还依赖本机的 SQL Server ODBC Driver 17/18、`sqlcmd.exe` 或 PostgreSQL 客户端工具，见下文。
 
-已实际验证：
-- SQL Server 2022 还原 `UFDATA.bak` 到测试库（ONLINE，711 张表）；
-- PostgreSQL 18.4 还原 566MB `.dump` 到测试库（约 3.7GB、38827 张表）。
+## 界面与功能
 
-运行时依赖：SQL Server `restore` 需要 `sqlcmd.exe`，PostgreSQL `restore` 需要 `psql.exe` / `pg_restore.exe`。说明见 [rust/README.md](rust/README.md)。
+界面分为三个区块：
 
-构建：
+### 文件处理
+
+- 支持 `.bak`、`.tar`、`.tar.gz`、`.tgz`、`.ba_`、`.xml`、`.dump` 文件；选择文件后点击「执行」。
+- 也可以把文件拖到窗口或程序图标上，拖入后自动开始处理。
+- 输出目录可选，仅 TAR/`.ba_` 使用；不选时输出到输入文件所在目录。
+- **TAR 处理**：`.tar` / `.tar.gz` / `.tgz` 安全解包（拒绝绝对路径和 `..`），并查找解出的 `.dump` 文件。
+- **`.ba_` 处理**：自动识别 gzip / 7z，解压到 `<文件名>_extracted` 文件夹并补 `.bak` 后缀；若只解出一个 `.bak`，接着进入 `.bak` 处理流程。
+- **XML 处理**：检查所在文件夹内所有 XML 是否 UTF-8，非 UTF-8 文件批量转换到 `UTF8转换_<时间>` 文件夹；超过 100MB 的 XML 自动拆分到 `拆分_<时间>` 文件夹（默认 100 万–250 万行/个，保持一级子元素完整），并把同目录的 `公共档案.xml` 复制进拆分文件夹。
+- **`.bak` 处理**：先诊断格式与 SQL Server 版本并给出 SQL 命令，然后依次弹框询问是否读取备份头并生成还原脚本、是否直接还原到数据库服务器。读取备份头时展示数据库、备份时间、文件列表和还原脚本；多年度备份会列出全部年度。直接还原前展示完整方案，确认后才执行。
+- **`.dump` 处理**：先只读归档信息（来源库、来源版本、TOC 条目等，不连数据库），再弹框询问是否直接还原到 PostgreSQL，确认方案后执行。
+- 结果区显示日志、还原方案和 SQL 脚本。
+
+### SQL Server / PostgreSQL 设置
+
+只保留两项连接设置，修改后自动保存（不含密码）：
+
+- **SQL Server**：实例（留空自动选择兼容实例）、认证方式（Windows 集成认证 / SQL Server 账号）、用户名、密码。
+- **PostgreSQL**：主机、端口、用户名、密码、客户端工具目录（留空自动查找 `C:\Program Files\PostgreSQL\<版本>\bin`）。
+
+密码只在本次操作中使用，不写入设置文件。设置保存在 `rust\DataGetTool-settings.json`。
+
+### 还原记录 / 清理
+
+- 直接还原成功的数据库会记录到 `rust\DataGetTool-restored.json`，包含引擎、服务器、库名、还原时间、来源备份和数据库身份标识（不含密码）。
+- 记录以复选框列表展示，支持全选后批量处理：
+  - **检查所选**：连接服务器核对现状（`ONLINE` / 已不存在、当前连接数、身份是否匹配）。
+  - **清理所选数据库**：确认后核对数据库身份，一致才执行 `DROP DATABASE`；正在使用的库会先询问是否断开连接。只能清理本工具还原并记录过的数据库。
+  - **仅移除所选记录**：只删除记录，不连接服务器、不删除任何数据库。
+- 连接凭据使用设置区块中的配置，用户名留空时沿用记录里的账号。
+
+## SQL Server 还原说明
+
+- 读取备份头需要本机安装 SQL Server ODBC 驱动（优先 ODBC Driver 17，18 也可）；密码不保存。
+- `DISK` 路径在 SQL Server 服务端解析：备份文件需对 SQL Server 服务账户可读（远程服务器需使用其可访问的共享路径）。
+- 直接还原只接受完整备份；差异 / 日志备份、加密备份、带损坏标记的备份会被拒绝并说明原因。
+- 目标库不存在时按备份中的数据库名新建；未指定目录时使用实例默认数据/日志目录，目标文件按数据库名命名为 `<库名>.mdf` / `<库名>_log.ldf`。
+- 同名库已存在时会单独弹框确认覆盖，确认后使用 `WITH REPLACE` 覆盖，原有数据无法恢复；执行后核对数据库状态为 `ONLINE` 才报告成功。
+- **多年度账套备份**：用友 `.ba_` 解出的 `UFDATA.bak` 等文件可能在一个备份文件内包含多个备份集（每个年度一个，数据库名如 `UFDATA_003_2015`、`UFDATA_003_2016`……）。直接还原会按备份集逐个还原为各自数据库名的年度库，每个年度库分别记录，不会只还原第一个年度；读取备份头也会列出全部备份集并生成对应 `FILE = Position` 的还原脚本。
+- 执行账号需要 `sysadmin` 或 `dbcreator` 权限。
+
+## PostgreSQL 还原说明
+
+- 针对 `pg_dump -Fc` 生成的 `.dump`（文件头 `PGDMP`，TAR 解包得到的也是这种文件）。
+- 需要本机安装 PostgreSQL 客户端工具 `psql` / `pg_restore`，默认在 `C:\Program Files\PostgreSQL\<版本>\bin` 查找，优先使用与目标服务器同大版本的客户端；找不到时可在设置中填写客户端目录。
+- 直接还原时先连接数据库给出方案（服务器版本、同名库是否存在），确认后执行：需要时先删除同名库（`DROP DATABASE ... WITH (FORCE)`），再 `CREATE DATABASE ... TEMPLATE template0`，然后用 `pg_restore --no-owner --no-privileges` 导入。
+- 同名库已存在时会单独弹框确认覆盖，原有数据无法恢复。归档中的属主和权限不迁移，所有对象归执行还原的用户所有。
+- 还原成功后记录数据库 oid，并在数据库注释写入 `DataGetTool-restore:...` 标记，供清理时核对身份。密码通过环境变量 `PGPASSWORD` 传给子进程，不写配置、不进日志。
+
+## 压缩 / 加密备份（MSSQLBAK）
+
+| 文件头 | 含义 | 能读取的实例 |
+| --- | --- | --- |
+| `TAPE` | 未压缩的 MTF 备份，可直接读出版本号 | 任何不低于来源版本的实例 |
+| `MSSQLBAK` | SQL Server 2022+ 的 `WITH COMPRESSION` / `WITH ENCRYPTION` 备份 | 仅 SQL Server 2022 (16.x) 及以上 |
+
+- SQL Server 2019 及以下实例读到 `MSSQLBAK` 会报 **Msg 3241「媒体簇格式不正确」**；经 ODBC 的第三方工具（如鼎信诺采集工具）可能显示为 **`SQLSTATE = 37000`**。这不是文件损坏，而是实例版本过低。
+- 是否加密以实例查到的备份头（`KeyAlgorithm` / `EncryptorType`）为准，工具另会按数据分布给出“疑似加密”提示。
+
+## 命令行（Rust sidecar）
+
+`rust\datagettool.exe` 同时提供 JSON CLI，输出单行 JSON，退出码 `0` 成功、非 `0` 失败：
+
+```text
+inspect  --path X.bak
+tar      --path X.tar|.tar.gz|.tgz [--out DIR]
+ba       --path X.ba_ [--out DIR]
+xml      --path X.xml
+instances [--path X.bak]
+header   --path X.bak [SQL 连接参数] [--script-out FILE]
+restore  --path X.bak|X.dump [连接参数] [--replace] [--yes]
+pg-info  --path X.dump [--pg-bin DIR]
+restored list | check | drop | forget ...
+```
+
+详细说明见 [rust/README.md](rust/README.md)。
+
+## 从源码构建
+
+Rust sidecar：
 
 ```powershell
 cd D:\Code\Projects\DataGetTool\rust
@@ -37,93 +114,14 @@ cargo test
 cargo build --release
 ```
 
-Tauri 桌面版在 [`desktop/`](desktop/README.md)：界面分为「文件处理」「SQL Server / PostgreSQL 设置」「还原记录 / 清理」三个区块，已能选择或拖入 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、读取备份头、数据库还原、批量检查和清理还原记录。`.bak`（及 `.ba_` 解出的单个 `.bak`）处理完成后会依次弹框询问是否读取备份头、是否直接还原数据库；PostgreSQL 设置统一放在设置区块。
+Tauri 便携版（仅生成便携 zip，不生成安装包）：
 
-仅提供免安装便携版：下载 `DataGetTool-0.2.5-portable.zip`（[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)），解压后直接运行 `DataGetTool.exe`（需系统有 WebView2，`rust\datagettool.exe` 需与主程序保持相对位置）。不再提供安装包。设置与还原记录保存在解压后的 `rust\` 文件夹内（`DataGetTool-settings.json`、`DataGetTool-restored.json`），删除整个解压文件夹即可清理残留。
-
-多年度账套备份（例如用友 `.ba_` 解出的 `UFDATA.bak`，一个备份文件内含多个备份集）直接还原时会逐年度还原为对应的数据库（如 `UFDATA_003_2015`、`UFDATA_003_2016`……），不会只还原第一个年度。
-
-完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
-
-
-## 功能
-
-- **SQL Server 备份诊断**：识别 `.bak` 的格式与来源版本（覆盖 SQL Server 6.0 – 2025），列出本机 SQL Server 实例并标出哪些实例能读取该备份，给出可直接执行的 `RESTORE HEADERONLY / FILELISTONLY` 语句和还原模板
-- **压缩 / 加密备份（`MSSQLBAK` 头）**：SQL Server 2022 起用 `WITH COMPRESSION` / `WITH ENCRYPTION` 生成的备份，版本号在压缩块内。工具会说明它只能还原到 2022+ 实例，低版本实例报 `Msg 3241`（第三方采集工具显示为 `SQLSTATE = 37000`），并可通过 SQL Server 实例读取备份头
-- **读取备份头并生成还原脚本**：连接实例执行 `RESTORE HEADERONLY / FILELISTONLY`，先核对实例版本够不够，把 ODBC 报错翻译成中文提示，按 `FILELISTONLY` 结果生成 `RESTORE DATABASE … WITH MOVE` 脚本（写到备份文件旁边）
-- **直接还原到实例（可选）**：界面勾选后（或 CLI `restore` 子命令）把完整备份 `.bak` 直接连实例还原（`.ba_` 解出的 `.bak` 也一样，勾选后会自动接着处理）：自动落到实例默认数据 / 日志目录，执行前给出方案让你确认，同名库已存在时单独再确认一次覆盖。差异 / 日志备份、加密备份、条带备份和带损坏标记的备份一律拒绝并说明原因
-- **直接还原到 PostgreSQL（可选）**：输入 `pg_dump -Fc` 生成的 `.dump`（TAR 解包得到的就是这种文件），勾选后（或 CLI `restore --path X.dump`）自动调用本机 PostgreSQL 的 `psql` / `pg_restore` 建库导入；默认不覆盖同名库
-- **清理已还原数据库**：[设置] 菜单里列出本工具直接还原过的库及其现状，选中后删除；删除前弹框确认，正在使用的库先问是否断开连接
-- **TAR 解包还原**：`.tar` / `.tar.gz` / `.tgz` 解包还原出 `.dump` 文件
-- **.ba_ 文件处理**：自动识别 gzip / 7z，解压后添加 `.bak` 后缀并识别版本；勾选「直接还原」且解出的 `.bak` 只有一个时，接着走 `.bak` 的直接还原
-- **XML 编码检查与转换**：检查所在文件夹内所有 XML 是否 UTF-8，非 UTF-8 的批量转换到同级新文件夹；超过 100MB 的 XML 自动拆分为多个子文件（100 万–250 万行/个，保持一级子元素完整），并把同目录的 `公共档案.xml` 复制进拆分文件夹，便于直接取数
-
-把文件拖到 exe 图标上（或命令行传入路径）会自动开始处理。输出目录是可选项：不选时结果输出到输入文件所在目录。
-
-## 压缩备份（MSSQLBAK）是怎么回事
-
-| 文件头 | 含义 | 能读取的实例 |
-| --- | --- | --- |
-| `TAPE` | 未压缩的 MTF 备份，可直接读出版本号 | 任何不低于来源版本的实例 |
-| `MSSQLBAK` | SQL Server 2022+ 的 `WITH COMPRESSION` / `WITH ENCRYPTION` 备份 | 仅 SQL Server 2022 (16.x) 及以上 |
-
-- 2019 及以下实例读到 `MSSQLBAK` 会报 **Msg 3241「媒体簇格式不正确」**；经 ODBC 的第三方工具（如鼎信诺采集工具）把它显示为 **`SQLSTATE = 37000`**。这不是文件损坏，而是实例版本过低——把采集工具指向 2022+ 实例即可。
-- 鼎信诺等采集工具的“帐套 / 账本 / 会计年”下拉按所选软件类型的模板 SQL 填充，年份为空时先确认软件类型选对（例：天心/天思 Sunlike 系的 `VHED` / `SDEP` 结构）。
-- `MSSQLBAK` 头内偏移 12 的标志位含义未证实，工具只原样展示；是否加密以实例查到的备份头（`KeyAlgorithm` / `EncryptorType`）为准，工具另会按数据分布给出“疑似加密”提示。
-
-## 通过 SQL Server 实例读取备份头
-
-1. 菜单 **[设置 → SQL Server 连接设置…]** 配置服务器/实例与认证方式。留空则每次自动选用本机能读取该备份的实例（优先正在运行的）。对话框里会列出本机实例及版本；带 `*` 的为必填项（认证方式、SQL Server 登录时的用户名）。
-2. Windows 集成认证失败（`18456`）时会询问是否改用 SQL Server 账号（如 `sa`）重试；密码**不保存**，每次弹窗输入。
-3. 机器上需有 SQL Server ODBC 驱动（优先 ODBC Driver 17；18 也可）。
-4. `DISK` 路径在 **SQL Server 服务端**解析：备份文件需对 SQL Server 服务账户可读（远程服务器需为其可访问的共享路径）。
-5. 读取成功后日志会给出数据库、备份类型、备份时间、来源版本、文件列表，并在备份文件旁生成 `<备份文件名>.restore.sql`；把其中的 `<目录>` 换成实例的数据目录即可执行。
-
-连接配置保存在 exe 同目录的 `DataGetTool-sqlserver.json`（不含密码）。
-
-## 直接还原到 SQL Server 实例（可选）
-
-默认只生成脚本，不动数据库。想一步到位时：
-
-1. 界面勾选 **「直接还原到数据库服务器」** 再点执行（或 CLI 用 `restore` 子命令）。连接沿用 [设置 → SQL Server 连接设置]，留空则自动选用本机能读取该备份的实例。
-2. 工具先读备份头并给出方案：目标库、数据 / 日志落点（都没指定时用实例默认目录；只指定数据目录时日志也放在数据目录，和生成的脚本一致）、每个文件的 `MOVE`。确认后才执行；**同名库已存在时会单独再问一次是否覆盖**，不确认就中止。覆盖时分两种情况，两种情况下目标文件都不会落到别的数据库或别的文件上：
-   - 落点就是同名库现有的文件：用一条带 `REPLACE` 的语句原地覆盖。备份读不了时服务器在改写文件之前就中止，旧库不受影响。
-   - 换了目录或文件布局不同：先把备份完整还原成一个临时库，确认它 `ONLINE` 后才删除同名库并把新库改成目标名。删除之前会再核对一次同名库仍是方案里的那一个；删除失败或结果无法确认时会说明现状，新还原的数据始终完整地留在临时库里。
-   - 工具会在执行前和删除旧库前各核对一次，但核对与删除之间不是原子操作：覆盖期间不要让其它会话删除重建同名库。
-3. 只还原**完整备份**。差异 / 日志备份、加密备份、条带备份（一个媒体集多个 `.bak`）、带损坏标记的备份会被拒绝并说明原因——这些请手动执行生成的脚本。
-4. 还原后核对数据库状态为 `ONLINE` 才报告成功。执行账号需要 `sysadmin` 或 `dbcreator` 权限；`DISK` 路径同样在服务端解析。
-
-## 直接还原到 PostgreSQL（可选）
-
-针对 `pg_dump -Fc` 生成的 `.dump`（文件头 `PGDMP`，TAR 解包得到的也是这种文件）：
-
-1. 需要本机装有 PostgreSQL 客户端工具（`psql` / `pg_restore`），默认到 `C:\Program Files\PostgreSQL\<版本>\bin` 找，并优先用与目标服务器同大版本的那套；找不到时用 `--pg-bin` 指定。
-2. 不勾选 **「直接还原到数据库服务器」** 时只读归档头（来源库、来源版本、TOC 条目数）并给出手动还原命令，不连数据库。
-3. 勾选后弹出连接窗口（主机 / 端口 / 用户 / 密码 / 目标库名，带 `*` 的为必填项；默认库名取归档里的库名）。工具先连库给出方案（服务器版本、同名库是否存在），确认后才执行：`CREATE DATABASE … TEMPLATE template0` → `pg_restore --no-owner --no-privileges`。
-4. **同名库已存在时单独再问一次是否覆盖**。覆盖时先把备份完整还原成一个临时名字的库，导入成功且核对无误后才 `DROP DATABASE … WITH (FORCE)` 删除旧库、把新库改成目标名。导入中途失败、或导入后核对不成时旧库都不受影响；删除前会再核对一次同名库仍是方案里的那一个，但核对与删除之间不是原子操作——还原期间不要让其它会话删除重建同名库。密码只在本次任务中使用，通过环境变量 `PGPASSWORD` 传给子进程，不写配置、不进日志（主机 / 端口 / 用户保存在 exe 同目录的 `DataGetTool-postgresql.json`）。
-5. 还原日志写到归档旁边的 `<归档名>.restore.log`；pg_restore 有报错时报告为失败并给出错误数与日志位置：新建目标库时已建的库保留以便检查；覆盖同名库时半成品临时库会自动删除，导入后核对没做成时新旧两个库都保留并给出收尾命令。
-6. 归档里的属主和权限不迁移，所有对象归执行还原的用户所有；从低版本升到高版本（如 12 → 18）属于正常用法，个别对象报错时看日志。还原成功后会记下库的 oid，并在数据库上写一条注释（`DataGetTool-restore:…`）作为标记，供「清理已还原数据库」核对身份；注释写不上（不是库属主）或后来被改动都没关系，按 oid 仍然认得出这个库。
-
-## 清理已还原数据库
-
-直接还原成功的库会记到 exe 同目录的 `DataGetTool-restored.json`（引擎、服务器、库名、还原时间、来源备份、库的身份标识；不含密码）。
-
-1. 菜单 **[设置 → 清理已还原数据库…]**：选服务器后列出这台服务器上本工具还原过的库，并连接服务器显示现状（`ONLINE` / 已不存在、当前连接数）。需要密码时弹窗询问，只在本次窗口中使用。
-2. 选中要删的库，点 **「清理所选数据库」**：先弹框列出要删的库和所在服务器并确认（默认选「否」）。确认后先核对服务器上的同名库仍是本工具当时还原的那一个（SQL Server 比对 database_id 和创建时间，PostgreSQL 比对库的 oid 和写在数据库注释里的标记），核对一致才执行 `DROP DATABASE`，数据文件一并删除、无法恢复。核对和删除之间做不到绝对原子（SQL Server 已把两者放进同一条批处理，PostgreSQL 的 `DROP DATABASE` 不能带条件）：清理期间不要让其它程序删除并重建同名库。
-3. 库正被其它连接使用时不会删除，会再问一次是否断开这些连接；同意之后才断开（PostgreSQL 只在此时用 `WITH (FORCE)`；SQL Server 先切单用户模式再删，删除失败会恢复多用户）。删除语句报错时会先复核服务器上的实际结果再如实说明；关闭窗口会停止处理剩下的库。
-4. 库已经不存在时只清除记录。记录文件写不进去（目录只读、文件被占用）不影响已经完成的删除，结果里会说明记录没能更新。
-5. 只能删记录里的库：不是本工具还原的库不会出现在列表里，请用 SSMS / psql 自行处理。同名库被删除重建过、或核对不了身份（旧版本的记录、还原时身份没记上）的，列表里会标明「不会删除」；确认已经自行处理过的，用 **「仅移除记录」** 把它从列表里去掉（不连接服务器、不删除任何东西）。SQL Server 的库被改名之后（哪怕再改回原名）创建时间会变，同样会被判成「不是同一个库」而拒绝删除：这样的库请手动删除，再用「仅移除记录」。
-
-## 从源码构建
-
-```bash
-pip install pyodbc py7zr
-python -m PyInstaller DataGetTool.spec      # 产物：dist/DataGetTool.exe（单文件，无需安装 Python）
+```powershell
+cd D:\Code\Projects\DataGetTool\desktop
+pwsh -File .\build-portable.ps1
 ```
 
-- `pyodbc`：读取备份头功能所需（打包必须；运行时缺 ODBC 驱动会提示）
-- `py7zr`：可选，仅处理 7z 格式的 `.ba_` 文件时需要
-- 测试：`python -m pytest -q`（不依赖真实 SQL Server / PostgreSQL，ODBC 和外部命令都用假对象模拟；个别界面用例需要能创建 Tk 窗口，创建不了时自动跳过）
+产物为 `dist\DataGetTool-<version>-portable.zip`，包含 `DataGetTool.exe`、`rust\datagettool.exe` 和 `使用说明.txt`。桌面端说明见 [desktop/README.md](desktop/README.md)。
 
 ## 许可证
 
@@ -131,4 +129,4 @@ python -m PyInstaller DataGetTool.spec      # 产物：dist/DataGetTool.exe（�
 
 ## 开发说明
 
-本项目采用 **Vibe Coding** 方式开发，由 AI 编码助手（Kimi Code、OpenCode）协作完成：功能实现、调试、打包与发布均由自然语言驱动、AI 辅助编码。
+本项目采用 **Vibe Coding** 方式开发，由 AI 编码助手协作完成：功能实现、调试、打包与发布均由自然语言驱动、AI 辅助编码。
