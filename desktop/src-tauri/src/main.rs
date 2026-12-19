@@ -200,13 +200,62 @@ fn run_restore(
 }
 
 #[tauri::command]
+fn restored_list(app: tauri::AppHandle) -> Result<String, String> {
+    run_cli(&app, &["restored".to_string(), "list".to_string()])
+}
+
+#[tauri::command]
+fn restored_action(
+    app: tauri::AppHandle,
+    action: String,
+    engine: String,
+    server: String,
+    database: String,
+    auth: String,
+    user: String,
+    password: String,
+    pg_bin: String,
+    force: bool,
+    yes: bool,
+) -> Result<String, String> {
+    let mut args = vec![
+        "restored".to_string(), action, "--engine".to_string(), engine,
+        "--server".to_string(), server, "--database".to_string(), database,
+    ];
+    if !user.trim().is_empty() {
+        args.push("--user".to_string());
+        args.push(user.trim().to_string());
+    }
+    if auth == "sql" {
+        args.push("--auth".to_string());
+        args.push("sql".to_string());
+    }
+    if !pg_bin.trim().is_empty() {
+        args.push("--pg-bin".to_string());
+        args.push(pg_bin.trim().to_string());
+    }
+    if force {
+        args.push("--force".to_string());
+    }
+    if yes {
+        args.push("--yes".to_string());
+    }
+    if !password.is_empty() {
+        args.push("--password-env".to_string());
+        args.push("DATAGETTOOL_RESTORED_PASSWORD".to_string());
+        return run_cli_with_env(&app, &args, &[("DATAGETTOOL_RESTORED_PASSWORD", &password)]);
+    }
+    run_cli(&app, &args)
+}
+
+#[tauri::command]
 fn run_instances(app: tauri::AppHandle) -> Result<String, String> {
     run_cli(&app, &["instances".to_string()])
 }
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pick_file, pick_output, run_action, run_instances, run_header, run_restore])
+        .invoke_handler(tauri::generate_handler![pick_file, pick_output, run_action, run_instances, run_header, run_restore, restored_list, restored_action])
         .run(tauri::generate_context!())
         .expect("error while running DataGetTool");
 }

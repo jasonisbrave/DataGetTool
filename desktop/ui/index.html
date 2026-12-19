@@ -58,6 +58,22 @@
           <button id="restore-execute" class="danger">确认执行还原</button>
         </div>
       </details>
+      <details id="restored-panel" class="header-panel" open>
+        <summary>还原记录管理 / 清理已还原数据库</summary>
+        <div class="grid">
+          <label>记录</label><select id="restored-select" size="5"></select>
+          <label>认证</label><select id="record-auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
+          <label>用户名</label><input id="record-user" placeholder="默认使用记录里的账号" />
+          <label>密码</label><input id="record-password" type="password" placeholder="检查/清理时填写，不保存" />
+          <label>覆盖选项</label><label class="check"><input id="record-force" type="checkbox" /> 允许断开连接后清理（危险）</label>
+        </div>
+        <div class="actions">
+          <button id="restored-refresh">刷新记录</button>
+          <button id="restored-check">检查状态</button>
+          <button id="restored-drop" class="danger">清理所选数据库</button>
+          <button id="restored-forget">仅移除记录</button>
+        </div>
+      </details>
     </section>
     <section class="card">
       <div class="result-head"><strong>结果</strong><span id="status">就绪</span></div>

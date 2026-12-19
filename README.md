@@ -1,6 +1,6 @@
 # DataGetTool
 
-Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，同时保留 Python + Tkinter 旧版作为兼容入口。
+Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理；同时保留 Python + Tkinter 旧版作为兼容入口。
 
 ## Tauri/Rust 桌面版（0.2.0）
 
@@ -37,7 +37,7 @@ cargo test
 cargo build --release
 ```
 
-Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头和数据库还原；安装包约 2.6MB。
+Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头、数据库还原、还原记录管理和清理已还原数据库；安装包约 2.6MB。
 
 下载最新 Tauri 安装包：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)。
 

@@ -1,6 +1,6 @@
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
-const state = { path: "", action: "", out: "", running: false };
+const state = { path: "", action: "", out: "", running: false, restored: [] };
 
 function detect(path) {
   const lower = String(path || "").toLowerCase();
@@ -158,7 +158,92 @@ async function runRestore(yes) {
       archive.textContent = `\n归档：${JSON.stringify(result.archive, null, 2)}`;
       $("extra").appendChild(archive);
     }
+    if (result.recorded) await refreshRestored();
     $("status").textContent = "完成";
+  } catch (error) {
+    $("result").textContent = String(error);
+    $("status").textContent = "失败";
+  } finally {
+    state.running = false;
+    render();
+  }
+}
+
+function selectedRecord() {
+  const select = $("restored-select");
+  const index = select.value;
+  return index === "" ? null : state.restored[Number(index)];
+}
+
+async function refreshRestored() {
+  try {
+    const raw = await invoke("restored_list");
+    const result = JSON.parse(raw);
+    state.restored = result.records || [];
+    const select = $("restored-select");
+    select.innerHTML = "";
+    state.restored.forEach((record, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      const engine = record.engine === "sqlserver" ? "SQL Server" : "PostgreSQL";
+      option.textContent = `${engine} | ${record.server} | ${record.database} | ${record.restored_at || ""}`;
+      select.appendChild(option);
+    });
+    if (!state.restored.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "暂无还原记录";
+      select.appendChild(option);
+    }
+  } catch (error) {
+    $("status").textContent = "读取记录失败";
+  }
+}
+
+function selectRecordChanged() {
+  const record = selectedRecord();
+  if (!record) return;
+  $("record-auth").value = record.auth === "sql" ? "sql" : "windows";
+  $("record-user").value = record.user || "";
+}
+
+async function restoredAction(action) {
+  const record = selectedRecord();
+  if (!record) return;
+  if (action === "drop" && !confirm(`确认清理数据库 ${record.database}？\n将执行 DROP DATABASE，数据文件一并删除，不可恢复。`)) return;
+  if (action === "forget" && !confirm(`仅移除 ${record.database} 的还原记录？\n不会删除数据库。`)) return;
+  state.running = true;
+  $("status").textContent = action === "check" ? "检查中" : action === "drop" ? "清理中" : "更新记录";
+  render();
+  try {
+    const raw = await invoke("restored_action", {
+      action,
+      engine: record.engine,
+      server: record.server,
+      database: record.database,
+      auth: $("record-auth").value,
+      user: $("record-user").value,
+      password: $("record-password").value,
+      pgBin: $("pg-bin").value,
+      force: $("record-force").checked,
+      yes: action === "drop",
+    });
+    const result = JSON.parse(raw);
+    if (result.record) {
+      const item = result.record;
+      $("result").textContent = [
+        `数据库：${item.database}`,
+        `服务器：${item.server}`,
+        `存在：${item.exists ? "是" : "否"}`,
+        `状态：${item.state || "未知"}`,
+        `连接数：${item.connections ?? "未知"}`,
+        `身份匹配：${item.identity_ok === true ? "是" : item.identity_ok === false ? "否" : "无法核对"}`,
+      ].join("\n");
+    } else {
+      $("result").textContent = result.message || JSON.stringify(result, null, 2);
+    }
+    $("status").textContent = result.ok ? "完成" : "失败";
+    await refreshRestored();
   } catch (error) {
     $("result").textContent = String(error);
     $("status").textContent = "失败";
@@ -189,5 +274,11 @@ $("run").addEventListener("click", run);
 $("run-header").addEventListener("click", runHeader);
 $("restore-plan").addEventListener("click", () => runRestore(false));
 $("restore-execute").addEventListener("click", () => runRestore(true));
+$("restored-refresh").addEventListener("click", refreshRestored);
+$("restored-check").addEventListener("click", () => restoredAction("check"));
+$("restored-drop").addEventListener("click", () => restoredAction("drop"));
+$("restored-forget").addEventListener("click", () => restoredAction("forget"));
+$("restored-select").addEventListener("change", selectRecordChanged);
 $("instances").addEventListener("click", showInstances);
 render();
+refreshRestored();

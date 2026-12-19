@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         "instances" => command_instances(&args[1..]),
         "header" => command_header(&args[1..]),
         "restore" => command_restore(&args[1..]),
+        "restored" => command_restored(&args[1..]),
         _ => Err(AppError::input(format!("未知命令：{}", args[0]))),
     };
     match result {
@@ -1549,6 +1550,220 @@ fn run_sqlcmd(server: &str, auth: &str, user: &str, password: &str, statement: &
     Ok((output.status.code().unwrap_or(1), decode(&output.stdout), decode(&output.stderr)))
 }
 
+fn restored_journal_path() -> PathBuf {
+    let folder = env::var("DATAGETTOOL_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        env::var("LOCALAPPDATA").map(|value| PathBuf::from(value).join("DataGetTool")).unwrap_or_else(|_| env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(".")))
+    });
+    folder.join("DataGetTool-restored.json")
+}
+
+fn journal_key(engine: &str, server: &str, database: &str) -> (String, String, String) {
+    (engine.to_string(), server.to_lowercase(), database.to_string())
+}
+
+fn load_restored_journal() -> Vec<Value> {
+    let raw = match fs::read_to_string(restored_journal_path()) {
+        Ok(raw) => raw,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else { return Vec::new(); };
+    items.into_iter().filter(|item| {
+        let engine = item.get("engine").and_then(Value::as_str).unwrap_or("");
+        let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+        let database = item.get("database").and_then(Value::as_str).unwrap_or("");
+        matches!(engine, "sqlserver" | "postgresql") && !server.is_empty() && !database.is_empty()
+    }).collect()
+}
+
+fn save_restored_journal(entries: &[Value]) -> Result<(), String> {
+    let path = restored_journal_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{error}"))?;
+    }
+    let text = serde_json::to_string_pretty(entries).map_err(|error| format!("{error}"))?;
+    fs::write(&path, text).map_err(|error| format!("{error}"))
+}
+
+fn record_restored(engine: &str, server: &str, database: &str, source: &str, user: &str, auth: &str, replaced: bool, extra: Value) -> bool {
+    let mut entries: Vec<Value> = load_restored_journal().into_iter().filter(|item| {
+        journal_key(item.get("engine").and_then(Value::as_str).unwrap_or(""), item.get("server").and_then(Value::as_str).unwrap_or(""), item.get("database").and_then(Value::as_str).unwrap_or("")) != journal_key(engine, server, database)
+    }).collect();
+    let mut record = serde_json::Map::new();
+    record.insert("engine".into(), Value::String(engine.into()));
+    record.insert("server".into(), Value::String(server.into()));
+    record.insert("database".into(), Value::String(database.into()));
+    record.insert("user".into(), Value::String(user.into()));
+    record.insert("auth".into(), Value::String(auth.into()));
+    record.insert("source".into(), Value::String(source.into()));
+    record.insert("replaced".into(), Value::Bool(replaced));
+    record.insert("restored_at".into(), Value::String(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()));
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            if matches!(key.as_str(), "host" | "port" | "identity") {
+                record.insert(key, value);
+            }
+        }
+    }
+    entries.push(Value::Object(record));
+    if entries.len() > 300 {
+        entries.drain(0..entries.len() - 300);
+    }
+    save_restored_journal(&entries).is_ok()
+}
+
+fn forget_restored(engine: &str, server: &str, database: &str) -> Result<(), String> {
+    let entries: Vec<Value> = load_restored_journal().into_iter().filter(|item| {
+        journal_key(item.get("engine").and_then(Value::as_str).unwrap_or(""), item.get("server").and_then(Value::as_str).unwrap_or(""), item.get("database").and_then(Value::as_str).unwrap_or("")) != journal_key(engine, server, database)
+    }).collect();
+    save_restored_journal(&entries)
+}
+
+fn find_restored(engine: &str, server: &str, database: &str) -> Option<Value> {
+    load_restored_journal().into_iter().find(|item| journal_key(item.get("engine").and_then(Value::as_str).unwrap_or(""), item.get("server").and_then(Value::as_str).unwrap_or(""), item.get("database").and_then(Value::as_str).unwrap_or("")) == journal_key(engine, server, database))
+}
+
+fn record_extra(host: Option<&str>, port: Option<u16>, identity: Value) -> Value {
+    json!({"host": host, "port": port, "identity": identity})
+}
+
+fn identity_ok(record: &Value, current: &Value) -> Option<bool> {
+    let planned = record.get("identity").and_then(Value::as_object)?;
+    if planned.is_empty() {
+        return None;
+    }
+    if planned.contains_key("oid") || planned.contains_key("marker") {
+        if let (Some(planned_oid), Some(current_oid)) = (planned.get("oid").and_then(Value::as_str), current.get("oid").and_then(Value::as_str)) {
+            return Some(planned_oid == current_oid);
+        }
+        if let (Some(planned_marker), Some(current_marker)) = (planned.get("marker").and_then(Value::as_str), current.get("marker").and_then(Value::as_str)) {
+            return Some(!planned_marker.is_empty() && planned_marker == current_marker);
+        }
+        return None;
+    }
+    let id = planned.get("id").and_then(Value::as_str);
+    let created = planned.get("created").and_then(Value::as_str);
+    let current_id = current.get("id").and_then(Value::as_str);
+    let current_created = current.get("created").and_then(Value::as_str);
+    match (id, created, current_id, current_created) {
+        (Some(id), Some(created), Some(current_id), Some(current_created)) => Some(id == current_id && created.get(..19) == current_created.get(..19)),
+        _ => None,
+    }
+}
+
+fn command_restored(args: &[String]) -> AppResult<Value> {
+    let subcommand = args.first().map(String::as_str).unwrap_or("list");
+    if subcommand == "list" {
+        let records = load_restored_journal();
+        return Ok(json!({"ok": true, "action": "restored_list", "records": records}));
+    }
+    let engine = arg_value(args, "--engine").unwrap_or_default();
+    let server = arg_value(args, "--server").unwrap_or_default();
+    let database = arg_value(args, "--database").unwrap_or_default();
+    let Some(record) = find_restored(&engine, &server, &database) else {
+        return Err(AppError { code: "NOT_RECORDED", message: format!("数据库 {database} 不在已还原记录里。"), exit_code: 2 });
+    };
+    if subcommand == "forget" {
+        forget_restored(&engine, &server, &database).map_err(|error| AppError::internal(format!("更新记录文件失败：{error}")))?;
+        return Ok(json!({"ok": true, "action": "restored_forget", "database": database, "message": format!("已移除数据库 {database} 的还原记录（没有删除任何数据库）。")}));
+    }
+    if subcommand != "check" && subcommand != "drop" {
+        return Err(AppError::input("restored 支持 list / check / drop / forget"));
+    }
+    let password = env::var(arg_value(args, "--password-env").unwrap_or_default()).unwrap_or_else(|_| arg_value(args, "--password").unwrap_or_default());
+    let user = arg_value(args, "--user").filter(|value| !value.is_empty()).unwrap_or_else(|| record.get("user").and_then(Value::as_str).unwrap_or("").to_string());
+    let auth = arg_value(args, "--auth").filter(|value| !value.is_empty()).unwrap_or_else(|| record.get("auth").and_then(Value::as_str).unwrap_or("windows").to_string());
+    let timeout = arg_value(args, "--timeout").and_then(|value| value.parse::<u32>().ok()).unwrap_or(10);
+    if engine == "sqlserver" {
+        let driver = pick_odbc_driver(&arg_value(args, "--driver").unwrap_or_default()).ok_or_else(|| AppError { code: "NO_ODBC_DRIVER", message: "未找到 SQL Server ODBC 驱动。".into(), exit_code: 7 })?;
+        let connection_string = sql_connection_string(&driver, &server, &auth, &user, &password);
+        let environment = Environment::new().map_err(|error| AppError::internal(format!("初始化 ODBC 失败：{error}")))?;
+        let connection = environment.connect_with_connection_string(&connection_string, ConnectionOptions { login_timeout_sec: Some(timeout), ..Default::default() }).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法连接 {server}：{error}"), exit_code: 6 })?;
+        let state_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created, state_desc, (SELECT count(*) FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID) AS connections FROM sys.databases d WHERE name = {}", tsql_literal(&database)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询数据库失败：{error}"), exit_code: 6 })?;
+        let existing = state_rows.first().cloned();
+        let identity_current = existing.as_ref().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or(Value::Null);
+        let verified = identity_ok(&record, &identity_current);
+        let mut checked = record.clone();
+        checked["exists"] = Value::Bool(existing.is_some());
+        checked["state"] = existing.as_ref().and_then(|row| row.get("state_desc")).cloned().unwrap_or(Value::Null);
+        checked["connections"] = existing.as_ref().and_then(|row| row.get("connections")).cloned().unwrap_or(Value::Null);
+        checked["identity_ok"] = verified.map(Value::Bool).unwrap_or(Value::Null);
+        if subcommand == "check" {
+            return Ok(json!({"ok": true, "action": "restored_check", "record": checked}));
+        }
+        if existing.is_none() {
+            forget_restored(&engine, &server, &database).ok();
+            return Ok(json!({"ok": true, "action": "restored_drop", "dropped": false, "existed": false, "database": database}));
+        }
+        if verified != Some(true) {
+            return Err(AppError { code: "DB_IDENTITY_MISMATCH", message: format!("数据库 {database} 不是记录里当时还原的那一个，没有删除。"), exit_code: 2 });
+        }
+        let connections = existing.as_ref().and_then(|row| row.get("connections")).and_then(Value::as_str).and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+        if connections > 0 && !args.iter().any(|arg| arg == "--force") {
+            return Ok(json!({"ok": false, "code": "DB_IN_USE", "database": database, "connections": connections, "message": format!("数据库 {database} 正被 {connections} 个连接使用，未删除。确认断开请加 --force。")}));
+        }
+        if !args.iter().any(|arg| arg == "--yes") {
+            return Err(AppError { code: "NEED_CONFIRM", message: "删除数据库需要 --yes。".into(), exit_code: 2 });
+        }
+        let planned = record.get("identity").cloned().unwrap_or_else(|| json!({}));
+        let id = planned.get("id").and_then(Value::as_str).unwrap_or("").replace('\'', "''");
+        let created = planned.get("created").and_then(Value::as_str).unwrap_or("").replace('\'', "''");
+        let mut steps = Vec::new();
+        if args.iter().any(|arg| arg == "--force") {
+            steps.push(format!("ALTER DATABASE [{}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", database.replace(']', "]]")));
+        }
+        steps.push(format!("DROP DATABASE [{}]", database.replace(']', "]]")));
+        let statement = format!("IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = {} AND database_id = {} AND CONVERT(varchar(19), create_date, 120) = N'{}') BEGIN RAISERROR(N'DataGetTool: identity changed', 16, 1); END ELSE BEGIN {}; END", tsql_literal(&database), if id.is_empty() { "0".into() } else { id }, created, steps.join(";"));
+        let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, &statement, timeout).map_err(|error| AppError { code: "DROP_FAILED", message: error, exit_code: 6 })?;
+        if code != 0 {
+            return Err(AppError { code: "DROP_FAILED", message: if err.trim().is_empty() { out } else { err }, exit_code: 6 });
+        }
+        let journal_error = forget_restored(&engine, &server, &database).err();
+        return Ok(json!({"ok": true, "action": "restored_drop", "dropped": true, "existed": true, "database": database, "forced": args.iter().any(|arg| arg == "--force"), "journal_error": journal_error}));
+    }
+    // PostgreSQL
+    let (host, port) = match server.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => (host.to_string(), port.parse::<u16>().unwrap_or(5432)),
+        _ => return Err(AppError { code: "NOT_RECORDED", message: format!("无法解析 PostgreSQL 地址：{server}"), exit_code: 2 }),
+    };
+    let pg_bin = find_pg_bin(&arg_value(args, "--pg-bin").unwrap_or_default(), 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具。".into(), exit_code: 2 })?;
+    let state = pg_database_state(&pg_bin, &host, port, &user, &password, &database).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error, exit_code: 2 })?;
+    let current_identity = if let Some(state) = &state {
+        let marker_sql = format!("SELECT COALESCE(pg_catalog.shobj_description(d.oid, 'pg_database'), '') FROM pg_catalog.pg_database d WHERE d.datname = {};", pg_quote_literal(&database));
+        let marker = pg_scalar(&pg_bin, &host, port, &user, &password, "postgres", &marker_sql).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error, exit_code: 2 })?;
+        let marker = marker.lines().find(|line| line.trim().starts_with("DataGetTool-restore:")).unwrap_or("").trim().to_string();
+        json!({"oid": state.get("oid").and_then(Value::as_u64).map(|value| value.to_string()), "marker": marker})
+    } else {
+        Value::Null
+    };
+    let verified = identity_ok(&record, &current_identity);
+    let mut checked = record.clone();
+    checked["exists"] = Value::Bool(state.is_some());
+    checked["state"] = state.as_ref().map(|value| Value::String(format!("正常（属主 {}，{}）", value.get("owner").and_then(Value::as_str).unwrap_or(""), value.get("size").and_then(Value::as_str).unwrap_or("")))).unwrap_or(Value::Null);
+    checked["connections"] = state.as_ref().and_then(|value| value.get("active_connections")).cloned().unwrap_or(Value::Null);
+    checked["identity_ok"] = verified.map(Value::Bool).unwrap_or(Value::Null);
+    if subcommand == "check" {
+        return Ok(json!({"ok": true, "action": "restored_check", "record": checked}));
+    }
+    if state.is_none() {
+        forget_restored(&engine, &server, &database).ok();
+        return Ok(json!({"ok": true, "action": "restored_drop", "dropped": false, "existed": false, "database": database}));
+    }
+    if verified != Some(true) {
+        return Err(AppError { code: "DB_IDENTITY_MISMATCH", message: format!("数据库 {database} 不是记录里当时还原的那一个，没有删除。"), exit_code: 2 });
+    }
+    let connections = state.as_ref().and_then(|value| value.get("active_connections")).and_then(Value::as_u64).unwrap_or(0);
+    if connections > 0 && !args.iter().any(|arg| arg == "--force") {
+        return Ok(json!({"ok": false, "code": "DB_IN_USE", "database": database, "connections": connections, "message": format!("数据库 {database} 正被 {connections} 个连接使用，未删除。确认断开请加 --force。")}));
+    }
+    if !args.iter().any(|arg| arg == "--yes") {
+        return Err(AppError { code: "NEED_CONFIRM", message: "删除数据库需要 --yes。".into(), exit_code: 2 });
+    }
+    let drop_sql = format!("DROP DATABASE {}{};", pg_quote_ident(&database), if args.iter().any(|arg| arg == "--force") { " WITH (FORCE)" } else { "" });
+    pg_scalar(&pg_bin, &host, port, &user, &password, "postgres", &drop_sql).map_err(|error| AppError { code: "DROP_FAILED", message: error, exit_code: 6 })?;
+    let journal_error = forget_restored(&engine, &server, &database).err();
+    Ok(json!({"ok": true, "action": "restored_drop", "dropped": true, "existed": true, "database": database, "forced": args.iter().any(|arg| arg == "--force"), "journal_error": journal_error}))
+}
+
 fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
     let path = require_file(&value, "BAK 文件")?;
@@ -1674,10 +1889,15 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     if final_state.as_str() != Some("ONLINE") {
         return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: format!("RESTORE 已执行但目标库未 ONLINE（当前：{final_state}）。"), exit_code: 6 });
     }
+    let identity_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).unwrap_or_default();
+    let identity = identity_rows.first().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or_else(|| json!({}));
+    let recorded = record_restored("sqlserver", &server, &db, &path.to_string_lossy(), &user, &auth, replace, record_extra(None, None, identity.clone()));
     let mut result = plan;
     result["executed"] = Value::Bool(true);
     result["action"] = Value::String("restore".into());
     result["state"] = final_state;
+    result["identity"] = identity;
+    result["recorded"] = Value::Bool(recorded);
     Ok(result)
 }
 
@@ -1771,10 +1991,19 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
     if code != 0 {
         return Err(AppError { code: "PG_RESTORE_FAILED", message: format!("pg_restore 失败（退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
     }
+    let oid_sql = format!("SELECT oid FROM pg_catalog.pg_database WHERE datname = {};", pg_quote_literal(&database));
+    let oid = pg_scalar(&bin, &host, port, &user, &password, "postgres", &oid_sql).unwrap_or_default().trim().to_string();
+    let marker = format!("DataGetTool-restore:{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let comment_sql = format!("COMMENT ON DATABASE {} IS {};", pg_quote_ident(&database), pg_quote_literal(&marker));
+    let marked = pg_scalar(&bin, &host, port, &user, &password, "postgres", &comment_sql).is_ok();
+    let identity = json!({"oid": if oid.is_empty() { Value::Null } else { Value::String(oid) }, "marker": if marked { Value::String(marker) } else { Value::Null }});
+    let recorded = record_restored("postgresql", &format!("{host}:{port}"), &database, &path.to_string_lossy(), &user, "", replace, record_extra(Some(&host), Some(port), identity.clone()));
     let mut result = plan;
     result["executed"] = Value::Bool(true);
     result["action"] = Value::String("pg_restore".into());
     result["ok"] = Value::Bool(true);
+    result["identity"] = identity;
+    result["recorded"] = Value::Bool(recorded);
     if !out.trim().is_empty() {
         result["output"] = Value::String(out.trim().chars().take(4000).collect::<String>());
     }

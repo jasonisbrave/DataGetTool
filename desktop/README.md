@@ -7,6 +7,7 @@
 - 查看本机 SQL Server 实例；
 - SQL Server 读取备份头并生成还原脚本；
 - PostgreSQL / SQL Server 生成还原方案、确认后执行还原；
+- 还原成功后记录数据库身份；支持还原记录列表、状态检查、身份核对、清理已还原数据库、仅移除记录；
 - 结果区展示日志、方案和 SQL 脚本。
 
 `restore` 已接入 Rust 实现：SQL Server 执行依赖 `sqlcmd.exe`，PostgreSQL 依赖 `psql.exe` / `pg_restore.exe`。已实际验证：
