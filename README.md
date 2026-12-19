@@ -1,6 +1,6 @@
 # DataGetTool
 
-Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理，0.2.2 将 SQL Server 设置与还原记录分区置于顶部，数据库还原作为文件处理的可选项；同时保留 Python + Tkinter 旧版作为兼容入口。
+Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理，0.2.2 将 SQL Server 设置与还原记录分区置于顶部，0.2.3 将界面整理为「文件处理」「SQL Server / PostgreSQL 设置」「还原记录 / 清理」三个区块，仅提供免安装便携版；0.2.4 将 .bak / .ba_ 的「读取备份头」「还原数据库」改为流程中的弹框询问，还原记录支持复选框批量处理，并恢复文件拖入窗口或程序图标自动处理；0.2.5 将设置与还原记录改存到解压后的 rust 文件夹，并支持多年度账套备份（如 .ba_ 解出的 UFDATA.bak）按备份集逐年度还原为多个数据库。同时保留 Python + Tkinter 旧版作为兼容入口。
 
 ## Tauri/Rust 桌面版（0.2.0）
 
@@ -37,10 +37,11 @@ cargo test
 cargo build --release
 ```
 
-Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头、数据库还原、还原记录管理和清理已还原数据库；安装包约 2.6MB。
+Tauri 桌面版在 [`desktop/`](desktop/README.md)：界面分为「文件处理」「SQL Server / PostgreSQL 设置」「还原记录 / 清理」三个区块，已能选择或拖入 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、读取备份头、数据库还原、批量检查和清理还原记录。`.bak`（及 `.ba_` 解出的单个 `.bak`）处理完成后会依次弹框询问是否读取备份头、是否直接还原数据库；PostgreSQL 设置统一放在设置区块。
 
-下载最新 Tauri 安装包：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)。
-免安装便携版：下载 `DataGetTool-0.2.2-portable.zip`，解压后直接运行 `DataGetTool.exe`（需系统有 WebView2）。
+仅提供免安装便携版：下载 `DataGetTool-0.2.5-portable.zip`（[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)），解压后直接运行 `DataGetTool.exe`（需系统有 WebView2，`rust\datagettool.exe` 需与主程序保持相对位置）。不再提供安装包。设置与还原记录保存在解压后的 `rust\` 文件夹内（`DataGetTool-settings.json`、`DataGetTool-restored.json`），删除整个解压文件夹即可清理残留。
+
+多年度账套备份（例如用友 `.ba_` 解出的 `UFDATA.bak`，一个备份文件内含多个备份集）直接还原时会逐年度还原为对应的数据库（如 `UFDATA_003_2015`、`UFDATA_003_2016`……），不会只还原第一个年度。
 
 完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
 

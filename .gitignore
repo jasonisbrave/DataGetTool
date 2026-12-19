@@ -19,6 +19,7 @@ dist/
 DataGetTool-sqlserver.json
 DataGetTool-postgresql.json
 DataGetTool-restored.json
+DataGetTool-settings.json
 
 # Rust 构建产物
 rust/target/

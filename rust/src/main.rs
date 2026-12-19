@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         "instances" => command_instances(&args[1..]),
         "header" => command_header(&args[1..]),
         "restore" => command_restore(&args[1..]),
+        "pg-info" => command_pg_info(&args[1..]),
         "restored" => command_restored(&args[1..]),
         _ => Err(AppError::input(format!("未知命令：{}", args[0]))),
     };
@@ -81,7 +82,7 @@ fn print_usage() {
            inspect --path X.bak\n\
            tar --path X.tar|.tar.gz|.tgz [--out DIR]\n\
            ba --path X.ba_ [--out DIR]\n\
-           xml | instances | header | restore\n\
+           xml | instances | header | restore | pg-info\n\
          Output is one JSON document; exit code 0=ok, non-zero=error."
     );
 }
@@ -1215,15 +1216,13 @@ fn header_summary(row: &Value) -> Value {
     })
 }
 
-fn restore_script(path: &Path, files: &[Value], database: &str, data_dir: &str, log_dir: &str) -> String {
+fn restore_script(path: &Path, files: &[Value], database: &str, data_dir: &str, log_dir: &str, file_position: Option<i64>) -> String {
     let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
-    let mut lines = vec![
-        format!("-- 还原脚本（路径按 SQL Server 服务端解析）：{database}"),
-        format!("RESTORE DATABASE [{}]", database.replace(']', "]]")),
-        format!("FROM {disk}"),
-        "WITH".to_string(),
-    ];
-    let mut moves = Vec::new();
+    let safe_db = database.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
+    let mut options: Vec<String> = Vec::new();
+    if let Some(position) = file_position {
+        options.push(format!("FILE = {position}"));
+    }
     for file in files {
         let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
         let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
@@ -1231,19 +1230,26 @@ fn restore_script(path: &Path, files: &[Value], database: &str, data_dir: &str, 
             continue;
         }
         let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
-        let is_log = logical.to_ascii_lowercase().contains("log") || base_name.to_ascii_lowercase().ends_with(".ldf");
+        let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf") || logical.to_ascii_lowercase().contains("log");
         let directory = if is_log { log_dir } else { data_dir };
         let target = if directory.trim().is_empty() {
             physical.to_string()
         } else {
-            format!("{}\\{}", directory.trim_end_matches(['\\', '/']), base_name)
+            format!("{}\\{}{}", directory.trim_end_matches(['\\', '/']), safe_db, if is_log { "_log.ldf" } else { ".mdf" })
         };
-        moves.push(format!("MOVE N'{}' TO N'{}'", logical.replace('\'', "''"), target.replace('\'', "''")));
+        options.push(format!("MOVE N'{}' TO N'{}'", logical.replace('\'', "''"), target.replace('\'', "''")));
     }
-    for (index, line) in moves.iter().enumerate() {
-        lines.push(format!("     {}{}", line, if index + 1 < moves.len() { "," } else { "," }));
+    options.push("REPLACE, STATS = 10;".to_string());
+    let mut lines = vec![
+        format!("-- 还原脚本（路径按 SQL Server 服务端解析）：{database}"),
+        format!("RESTORE DATABASE [{}]", database.replace(']', "]]")),
+        format!("FROM {disk}"),
+        "WITH".to_string(),
+    ];
+    for (index, line) in options.iter().enumerate() {
+        let suffix = if index + 1 < options.len() { "," } else { "" };
+        lines.push(format!("     {}{}", line, suffix));
     }
-    lines.push("     REPLACE, STATS = 10;".to_string());
     lines.join("\n")
 }
 
@@ -1281,13 +1287,38 @@ fn command_header(args: &[String]) -> AppResult<Value> {
         return Err(AppError { code: "NO_BACKUPSET", message: "备份文件中没有可识别的备份集（文件可能不完整）。".into(), exit_code: 6 });
     }
     let include_files = !args.iter().any(|arg| arg == "--no-files");
+    let multiple = header_rows.len() > 1;
+    let explicit_db = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty());
+    if multiple && explicit_db.is_some() {
+        return Err(AppError::input("备份文件包含多个备份集（多年度），不能指定单一目标库名。"));
+    }
     let files = if include_files {
         odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY 失败：{error}"), exit_code: 6 })?
     } else {
         Vec::new()
     };
     let summary = header_summary(&header_rows[0]);
-    let db_name = arg_value(args, "--db-name").or_else(|| summary.get("database").and_then(Value::as_str).map(|value| value.to_string())).unwrap_or_default();
+    let data_dir = arg_value(args, "--data-dir").unwrap_or_default();
+    let log_dir = arg_value(args, "--log-dir").unwrap_or_default();
+    let mut backup_sets = Vec::new();
+    let mut script_parts = Vec::new();
+    for (index, row) in header_rows.iter().enumerate() {
+        let position = row_text(row, "Position").and_then(|value| value.parse::<i64>().ok()).unwrap_or((index + 1) as i64);
+        let set_summary = header_summary(row);
+        let set_files = if !include_files {
+            Vec::new()
+        } else if multiple {
+            odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk} WITH FILE = {position}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY（Position {position}）失败：{error}"), exit_code: 6 })?
+        } else {
+            files.clone()
+        };
+        let db_name = set_summary.get("database").and_then(Value::as_str).unwrap_or("").to_string();
+        let script_db = if multiple { db_name.clone() } else { explicit_db.clone().unwrap_or(db_name.clone()) };
+        if !set_files.is_empty() && !script_db.is_empty() {
+            script_parts.push(restore_script(&path, &set_files, &script_db, &data_dir, &log_dir, if multiple { Some(position) } else { None }));
+        }
+        backup_sets.push(json!({"position": position, "summary": set_summary, "files": set_files}));
+    }
     let mut result = json!({
         "ok": true,
         "action": "header",
@@ -1305,12 +1336,13 @@ fn command_header(args: &[String]) -> AppResult<Value> {
         "version": version,
         "version_code": code,
         "backup_count": header_rows.len(),
+        "backup_sets": backup_sets,
         "summary": summary,
         "header": header_rows,
         "files": files
     });
-    if !files.is_empty() && !db_name.is_empty() {
-        let script = restore_script(&path, &files, &db_name, &arg_value(args, "--data-dir").unwrap_or_default(), &arg_value(args, "--log-dir").unwrap_or_default());
+    if !script_parts.is_empty() {
+        let script = script_parts.join("\nGO\n\n");
         result["script_text"] = Value::String(script.clone());
         if let Some(target) = arg_value(args, "--script-out") {
             if !target.trim().is_empty() {
@@ -1550,11 +1582,47 @@ fn run_sqlcmd(server: &str, auth: &str, user: &str, password: &str, statement: &
     Ok((output.status.code().unwrap_or(1), decode(&output.stdout), decode(&output.stderr)))
 }
 
+fn state_dir() -> PathBuf {
+    if let Ok(value) = env::var("DATAGETTOOL_STATE_DIR") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    // 默认与 datagettool.exe 同目录：便携版即解压后的 rust 文件夹，删除该文件夹即可清理残留。
+    env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn migrate_legacy_state_file(name: &str) -> PathBuf {
+    let target = state_dir().join(name);
+    if target.exists() {
+        return target;
+    }
+    let Some(legacy_dir) = env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| PathBuf::from(value).join("DataGetTool"))
+    else {
+        return target;
+    };
+    let source = legacy_dir.join(name);
+    if !source.is_file() {
+        return target;
+    }
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::copy(&source, &target).is_ok() {
+        let _ = fs::remove_file(&source);
+        let _ = fs::remove_dir(&legacy_dir);
+    }
+    target
+}
+
 fn restored_journal_path() -> PathBuf {
-    let folder = env::var("DATAGETTOOL_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        env::var("LOCALAPPDATA").map(|value| PathBuf::from(value).join("DataGetTool")).unwrap_or_else(|_| env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from(".")))
-    });
-    folder.join("DataGetTool-restored.json")
+    migrate_legacy_state_file("DataGetTool-restored.json")
 }
 
 fn journal_key(engine: &str, server: &str, database: &str) -> (String, String, String) {
@@ -1764,6 +1832,18 @@ fn command_restored(args: &[String]) -> AppResult<Value> {
     Ok(json!({"ok": true, "action": "restored_drop", "dropped": true, "existed": true, "database": database, "forced": args.iter().any(|arg| arg == "--force"), "journal_error": journal_error}))
 }
 
+fn sql_restore_statement(disk: &str, database: &str, position: i64, moves: &[(String, String)], replace: bool) -> String {
+    let mut options = vec![format!("FILE = {position}")];
+    for (logical, target) in moves {
+        options.push(format!("MOVE {} TO {}", tsql_literal(logical), tsql_literal(target)));
+    }
+    if replace {
+        options.push("REPLACE".to_string());
+    }
+    options.push("STATS = 10".to_string());
+    format!("RESTORE DATABASE [{}]\nFROM {disk}\nWITH\n     {};", database.replace(']', "]]"), options.join(",\n     "))
+}
+
 fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
     let path = require_file(&value, "BAK 文件")?;
@@ -1785,28 +1865,13 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let connection = environment.connect_with_connection_string(&connection_string, ConnectionOptions { login_timeout_sec: Some(timeout.max(1)), ..Default::default() }).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法连接 {server}：{error}"), exit_code: 6 })?;
     let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
     let header_rows = odbc_query(&connection, &format!("RESTORE HEADERONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE HEADERONLY 失败：{error}"), exit_code: 6 })?;
-    let Some(header) = header_rows.first() else {
+    if header_rows.is_empty() {
         return Err(AppError { code: "NO_BACKUPSET", message: "备份文件中没有可识别的备份集。".into(), exit_code: 6 });
-    };
-    let backup_type_text = row_text(header, "BackupTypeDescription").unwrap_or_else(|| row_text(header, "BackupType").unwrap_or_default());
-    let backup_type = row_text(header, "BackupType").unwrap_or_default();
-    if backup_type != "1" && !backup_type_text.eq_ignore_ascii_case("Database") {
-        return Err(AppError { code: "NOT_FULL_BACKUP", message: format!("备份类型是「{backup_type_text}」：工具只直接还原完整备份。"), exit_code: 2 });
     }
-    if row_bool(header, "IsDamaged") {
-        return Err(AppError { code: "DAMAGED_BACKUP", message: "备份头带有 IsDamaged 标志，拒绝直接还原。".into(), exit_code: 2 });
-    }
-    if header.get("KeyAlgorithm").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) || header.get("EncryptorType").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) {
-        return Err(AppError { code: "ENCRYPTED_BACKUP", message: "加密备份需要先还原证书，工具不处理证书。".into(), exit_code: 2 });
-    }
-    let files = odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY 失败：{error}"), exit_code: 6 })?;
-    if files.is_empty() {
-        return Err(AppError { code: "INVALID_INPUT", message: "FILELISTONLY 没有返回文件列表，无法确定落点。".into(), exit_code: 2 });
-    }
-    let source_db = row_text(header, "DatabaseName").unwrap_or_else(|| path.file_stem().and_then(|value| value.to_str()).unwrap_or("RestoredDB").to_string());
-    let db = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty()).unwrap_or(source_db.clone());
-    if db.chars().count() > 128 || db.contains(']') {
-        return Err(AppError::input("目标数据库名不合法"));
+    let multiple = header_rows.len() > 1;
+    let explicit_db = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty());
+    if multiple && explicit_db.is_some() {
+        return Err(AppError::input("备份文件包含多个备份集（多年度），不能指定单一目标库名；请留空按各备份集中的数据库名还原。"));
     }
     let mut data_dir = arg_value(args, "--data-dir").unwrap_or_default();
     let mut log_dir = arg_value(args, "--log-dir").unwrap_or_default();
@@ -1823,82 +1888,162 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     if log_dir.trim().is_empty() {
         log_dir = data_dir.clone();
     }
-    let existing_rows = odbc_query(&connection, &format!("SELECT name, state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询目标库失败：{error}"), exit_code: 6 })?;
-    let exists = !existing_rows.is_empty();
-    let mut moves = Vec::new();
-    for file in &files {
-        let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
-        let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
-        if logical.is_empty() {
-            continue;
+    let mut sets: Vec<Value> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+    for (index, header) in header_rows.iter().enumerate() {
+        let position = row_text(header, "Position").and_then(|value| value.parse::<i64>().ok()).unwrap_or((index + 1) as i64);
+        let source_db = row_text(header, "DatabaseName").unwrap_or_else(|| format!("RestoredDB_{position}"));
+        let backup_type_text = row_text(header, "BackupTypeDescription").unwrap_or_else(|| row_text(header, "BackupType").unwrap_or_default());
+        let backup_type = row_text(header, "BackupType").unwrap_or_default();
+        if backup_type != "1" && !backup_type_text.eq_ignore_ascii_case("Database") {
+            return Err(AppError { code: "NOT_FULL_BACKUP", message: format!("数据库 {source_db}（Position {position}）的备份类型是「{backup_type_text}」：工具只直接还原完整备份。"), exit_code: 2 });
         }
-        let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
-        let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf");
-        let directory = if is_log { &log_dir } else { &data_dir };
+        if row_bool(header, "IsDamaged") {
+            return Err(AppError { code: "DAMAGED_BACKUP", message: format!("数据库 {source_db}（Position {position}）的备份头带有 IsDamaged 标志，拒绝直接还原。"), exit_code: 2 });
+        }
+        if header.get("KeyAlgorithm").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) || header.get("EncryptorType").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) {
+            return Err(AppError { code: "ENCRYPTED_BACKUP", message: format!("数据库 {source_db}（Position {position}）是加密备份，需要先还原证书，工具不处理证书。"), exit_code: 2 });
+        }
+        let db = explicit_db.clone().unwrap_or(source_db.clone());
+        if db.chars().count() > 128 || db.contains(']') {
+            return Err(AppError::input(format!("目标数据库名不合法：{db}")));
+        }
+        if !seen_names.insert(db.to_lowercase()) {
+            return Err(AppError::input(format!("备份文件包含重复的目标库名：{db}")));
+        }
+        let files = odbc_query(&connection, &format!("RESTORE FILELISTONLY FROM {disk} WITH FILE = {position}"), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("RESTORE FILELISTONLY（{db}，Position {position}）失败：{error}"), exit_code: 6 })?;
+        if files.is_empty() {
+            return Err(AppError::input(format!("备份集 Position {position}（{db}）没有返回文件列表，无法确定落点。")));
+        }
+        let existing_rows = odbc_query(&connection, &format!("SELECT name, state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询目标库 {db} 失败：{error}"), exit_code: 6 })?;
+        let exists = !existing_rows.is_empty();
         let safe_db = db.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
-        let file_name = if is_log { format!("{safe_db}_log.ldf") } else { format!("{safe_db}.mdf") };
-        let target = format!("{}\\{}", directory.trim_end_matches(['\\', '/']), file_name);
-        moves.push((logical.to_string(), target));
+        let mut moves = Vec::new();
+        for file in &files {
+            let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
+            let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
+            if logical.is_empty() {
+                continue;
+            }
+            let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
+            let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf");
+            let directory = if is_log { &log_dir } else { &data_dir };
+            let file_name = if is_log { format!("{safe_db}_log.ldf") } else { format!("{safe_db}.mdf") };
+            let target = format!("{}\\{}", directory.trim_end_matches(['\\', '/']), file_name);
+            moves.push((logical.to_string(), target));
+        }
+        if moves.is_empty() {
+            return Err(AppError::input(format!("数据库 {db} 无法从备份文件生成 MOVE 目标。")));
+        }
+        let statement = sql_restore_statement(&disk, &db, position, &moves, replace);
+        sets.push(json!({
+            "position": position,
+            "database": db,
+            "source_database": source_db,
+            "backup_type": backup_type_text,
+            "backup_start": row_text(header, "BackupStartDate"),
+            "exists": exists,
+            "existing": existing_rows,
+            "replace": replace && exists,
+            "files": moves.iter().map(|(logical, target)| json!({"logical": logical, "target": target})).collect::<Vec<_>>(),
+            "statement": statement,
+            "warnings": if exists && !replace { vec![format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")] } else { Vec::new() }
+        }));
     }
-    if moves.is_empty() {
-        return Err(AppError::input("无法从备份文件生成 MOVE 目标。"));
-    }
-    let mut move_sql = Vec::new();
-    for (logical, target) in &moves {
-        move_sql.push(format!("MOVE {} TO {}", tsql_literal(logical), tsql_literal(target)));
-    }
-    let mut with_clause = move_sql.join(",\n     ");
-    if replace {
-        with_clause.push_str(",\n     REPLACE");
-    }
-    with_clause.push_str(",\n     STATS = 10;");
-    let statement = format!("RESTORE DATABASE [{}]\nFROM {disk}\nWITH\n     {with_clause}", db.replace(']', "]]"));
+    let any_exists = sets.iter().any(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false));
+    let first = sets[0].clone();
+    let combined_statement = sets.iter().filter_map(|set| set.get("statement").and_then(Value::as_str)).collect::<Vec<_>>().join("\nGO\n\n");
+    let warnings: Vec<String> = if any_exists && !replace {
+        sets.iter()
+            .filter(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|set| set.get("database").and_then(Value::as_str).map(|db| format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let plan = json!({
         "ok": true,
         "action": "restore_plan",
         "executed": false,
         "path": path.to_string_lossy(),
         "server": server,
-        "database": db,
-        "source_database": source_db,
-        "backup_type": backup_type_text,
-        "backup_start": row_text(header, "BackupStartDate"),
+        "database": first["database"],
+        "source_database": first["source_database"],
+        "backup_type": first["backup_type"],
+        "backup_start": first["backup_start"],
+        "backup_count": sets.len(),
+        "databases": sets,
         "version": version,
         "version_code": code,
         "data_dir": data_dir,
         "log_dir": log_dir,
-        "exists": exists,
-        "existing": existing_rows,
-        "replace": replace && exists,
-        "files": moves.iter().map(|(logical, target)| json!({"logical": logical, "target": target})).collect::<Vec<_>>(),
-        "statement": statement,
-        "warnings": if exists && !replace { vec![format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")] } else { Vec::new() }
+        "exists": any_exists,
+        "existing": first["existing"],
+        "replace": replace && any_exists,
+        "files": first["files"],
+        "statement": combined_statement,
+        "warnings": warnings
     });
     if !yes {
         return Ok(plan);
     }
-    if exists && !replace {
-        return Err(AppError { code: "DB_EXISTS", message: format!("目标库 {db} 已存在；如确认覆盖请加 --replace。"), exit_code: 2 });
+    if any_exists && !replace {
+        let names: Vec<String> = sets.iter().filter(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false)).filter_map(|set| set.get("database").and_then(Value::as_str).map(str::to_string)).collect();
+        return Err(AppError { code: "DB_EXISTS", message: format!("目标库 {} 已存在；如确认覆盖请加 --replace。", names.join("、")), exit_code: 2 });
     }
-    let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, &statement, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
-    if code != 0 {
-        return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("RESTORE DATABASE 失败（sqlcmd 退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 6 });
+    let mut outcomes = Vec::new();
+    for set in &sets {
+        let db = set.get("database").and_then(Value::as_str).unwrap_or_default().to_string();
+        let statement = set.get("statement").and_then(Value::as_str).unwrap_or_default();
+        let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, statement, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
+        if code != 0 {
+            return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("还原数据库 {db} 失败（sqlcmd 退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 6 });
+        }
+        let state = odbc_query(&connection, &format!("SELECT state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("核对数据库 {db} 状态失败：{error}"), exit_code: 6 })?;
+        let final_state = state.first().and_then(|row| row.get("state_desc")).cloned().unwrap_or(Value::Null);
+        if final_state.as_str() != Some("ONLINE") {
+            return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: format!("数据库 {db} 的 RESTORE 已执行但未 ONLINE（当前：{final_state}）。"), exit_code: 6 });
+        }
+        let identity_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).unwrap_or_default();
+        let identity = identity_rows.first().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or_else(|| json!({}));
+        let recorded = record_restored("sqlserver", &server, &db, &path.to_string_lossy(), &user, &auth, replace, record_extra(None, None, identity.clone()));
+        let mut outcome = set.clone();
+        outcome["state"] = final_state;
+        outcome["identity"] = identity;
+        outcome["recorded"] = Value::Bool(recorded);
+        outcomes.push(outcome);
     }
-    let state = odbc_query(&connection, &format!("SELECT state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("核对目标库状态失败：{error}"), exit_code: 6 })?;
-    let final_state = state.first().and_then(|row| row.get("state_desc")).cloned().unwrap_or(Value::Null);
-    if final_state.as_str() != Some("ONLINE") {
-        return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: format!("RESTORE 已执行但目标库未 ONLINE（当前：{final_state}）。"), exit_code: 6 });
-    }
-    let identity_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).unwrap_or_default();
-    let identity = identity_rows.first().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or_else(|| json!({}));
-    let recorded = record_restored("sqlserver", &server, &db, &path.to_string_lossy(), &user, &auth, replace, record_extra(None, None, identity.clone()));
+    let restored_names: Vec<String> = outcomes.iter().filter_map(|outcome| outcome.get("database").and_then(Value::as_str).map(str::to_string)).collect();
+    let all_recorded = outcomes.iter().all(|outcome| outcome.get("recorded").and_then(Value::as_bool).unwrap_or(false));
+    let first_outcome = outcomes[0].clone();
     let mut result = plan;
     result["executed"] = Value::Bool(true);
     result["action"] = Value::String("restore".into());
-    result["state"] = final_state;
-    result["identity"] = identity;
-    result["recorded"] = Value::Bool(recorded);
+    result["database"] = first_outcome["database"].clone();
+    result["state"] = first_outcome["state"].clone();
+    result["identity"] = first_outcome["identity"].clone();
+    result["recorded"] = Value::Bool(all_recorded);
+    result["restored_databases"] = json!(restored_names);
+    result["databases"] = Value::Array(outcomes);
     Ok(result)
+}
+
+fn command_pg_info(args: &[String]) -> AppResult<Value> {
+    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("pg-info 需要 --path"))?;
+    let path = require_file(&value, "PostgreSQL 归档文件")?;
+    if !is_pg_archive(&path) {
+        return Err(AppError::input("不是 PostgreSQL 归档文件（文件头应为 PGDMP）"));
+    }
+    let explicit_bin = arg_value(args, "--pg-bin").unwrap_or_default();
+    let bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具 psql / pg_restore。".into(), exit_code: 2 })?;
+    let archive = pg_archive_info(&bin, &path).map_err(|error| AppError { code: "PG_ARCHIVE_UNREADABLE", message: error, exit_code: 2 })?;
+    Ok(json!({
+        "ok": true,
+        "action": "pg_info",
+        "path": path.to_string_lossy(),
+        "pg_bin": bin.to_string_lossy(),
+        "archive": archive
+    }))
 }
 
 fn command_restore(args: &[String]) -> AppResult<Value> {
@@ -2008,4 +2153,33 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
         result["output"] = Value::String(out.trim().chars().take(4000).collect::<String>());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_statement_uses_backup_set_position_and_moves() {
+        let moves = vec![
+            ("Ufmodel".to_string(), "D:\\data\\UFDATA_003_2016.mdf".to_string()),
+            ("Ufmodel_LOG".to_string(), "D:\\data\\UFDATA_003_2016_log.ldf".to_string()),
+        ];
+        let statement = sql_restore_statement("DISK = N'C:\\backup\\UFDATA.bak'", "UFDATA_003_2016", 2, &moves, false);
+        assert!(statement.contains("RESTORE DATABASE [UFDATA_003_2016]"));
+        assert!(statement.contains("FROM DISK = N'C:\\backup\\UFDATA.bak'"));
+        assert!(statement.contains("WITH\n     FILE = 2,"));
+        assert!(statement.contains("MOVE N'Ufmodel' TO N'D:\\data\\UFDATA_003_2016.mdf'"));
+        assert!(statement.contains("MOVE N'Ufmodel_LOG' TO N'D:\\data\\UFDATA_003_2016_log.ldf'"));
+        assert!(statement.ends_with("STATS = 10;"));
+        assert!(!statement.contains("REPLACE"));
+    }
+
+    #[test]
+    fn restore_statement_supports_replace() {
+        let moves = vec![("Ufmodel".to_string(), "D:\\data\\UFDATA_003_2017.mdf".to_string())];
+        let statement = sql_restore_statement("DISK = N'C:\\backup\\UFDATA.bak'", "UFDATA_003_2017", 3, &moves, true);
+        assert!(statement.contains("FILE = 3,"));
+        assert!(statement.contains("REPLACE,"));
+    }
 }
