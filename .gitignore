@@ -19,3 +19,9 @@ dist/
 DataGetTool-sqlserver.json
 DataGetTool-postgresql.json
 DataGetTool-restored.json
+
+# Rust 构建产物
+rust/target/
+
+# Tauri 构建产物
+desktop/src-tauri/target/

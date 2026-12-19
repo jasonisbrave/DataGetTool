@@ -3,6 +3,38 @@
 一个 Windows 桌面小工具（Python + Tkinter 图形界面），用于处理数据备份与导出文件的常用前置工作。
 **单一版本，不再区分 stable / beta**：业务逻辑全部在 `datagettool_core.py`，`DataGetTool.py` 只是界面。
 
+## Rust sidecar（迁移进行中）
+
+工具箱正在按 Tauri/Rust 路线迁移，DataGetTool 先提供一个 Rust CLI 子项目：
+
+```text
+rust/
+  Cargo.toml
+  src/main.rs
+  tests/cli.rs
+```
+
+已用 Rust 实现：
+
+- `.bak` 诊断：MTF/MSSQLBAK 文件头、SQL Server 内部版本、备份类型、疑似加密统计；
+- TAR 安全解包（.tar/.tar.gz/.tgz）并查找 `.dump`；
+- `.ba_` 解压（gzip/7z）并补 `.bak` 后缀；
+- XML 编码检查/转换、超大 XML 拆分与配套文件复制；
+- SQL Server 本机实例发现与备份兼容性判断。
+
+`header`、`restore` 暂时代理原 Python CLI，保持现有 JSON 契约。说明见 [rust/README.md](rust/README.md)。
+
+构建：
+
+```powershell
+cd D:\Code\Projects\DataGetTool\rust
+cargo test
+cargo build --release
+```
+
+桌面版迁移壳（Tauri）在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml` 文件并调用 Rust sidecar，安装包约 2.5MB；`header` / `restore` 仍需 Python 代理。完整 SQL Server/PostgreSQL 还原界面下一阶段补齐。
+
+
 ## 功能
 
 - **SQL Server 备份诊断**：识别 `.bak` 的格式与来源版本（覆盖 SQL Server 6.0 – 2025），列出本机 SQL Server 实例并标出哪些实例能读取该备份，给出可直接执行的 `RESTORE HEADERONLY / FILELISTONLY` 语句和还原模板

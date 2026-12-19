@@ -1,0 +1,15 @@
+[package]
+name = "datagettool-desktop"
+version = "0.2.0"
+edition = "2021"
+description = "DataGetTool desktop (Tauri/Rust migration)"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
