@@ -1,9 +1,8 @@
 # DataGetTool
 
-一个 Windows 桌面小工具（Python + Tkinter 图形界面），用于处理数据备份与导出文件的常用前置工作。
-**单一版本，不再区分 stable / beta**：业务逻辑全部在 `datagettool_core.py`，`DataGetTool.py` 只是界面。
+Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，同时保留 Python + Tkinter 旧版作为兼容入口。
 
-## Rust 桌面版（迁移中）
+## Tauri/Rust 桌面版（0.2.0）
 
 DataGetTool 正在从 Python + Tkinter 桌面版迁移到 Tauri/Rust 桌面版，目录结构：
 
@@ -38,7 +37,11 @@ cargo test
 cargo build --release
 ```
 
-Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头和数据库还原；安装包约 2.6MB。完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
+Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头和数据库还原；安装包约 2.6MB。
+
+下载最新 Tauri 安装包：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)。
+
+完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
 
 
 ## 功能
