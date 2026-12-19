@@ -40,6 +40,7 @@ cargo build --release
 Tauri 桌面版在 [`desktop/`](desktop/README.md)：已能选择 `.bak`/`.tar`/`.ba_`/`.xml`/`.dump` 文件，支持诊断、解包、XML、实例查看、读取备份头、数据库还原、还原记录管理和清理已还原数据库；安装包约 2.6MB。
 
 下载最新 Tauri 安装包：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)。
+免安装便携版：下载 `DataGetTool-0.2.2-portable.zip`，解压后直接运行 `DataGetTool.exe`（需系统有 WebView2）。
 
 完整桌面版仍保留 Python GUI 作为旧入口，待 Tauri 功能补齐后移除。
 
