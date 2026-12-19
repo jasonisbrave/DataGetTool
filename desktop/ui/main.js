@@ -2,6 +2,15 @@ const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 const state = { path: "", action: "", out: "", running: false, restored: [] };
 
+function activateTab(name) {
+  document.querySelectorAll(".tab-btn").forEach((button) => {
+    button.classList.toggle("active", button.dataset.tab === name);
+  });
+  document.querySelectorAll(".tab-view").forEach((view) => {
+    view.classList.toggle("active", view.id === `tab-${name}`);
+  });
+}
+
 function detect(path) {
   const lower = String(path || "").toLowerCase();
   if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz") || lower.endsWith(".tar")) return "tar";
@@ -270,6 +279,9 @@ async function showInstances() {
 
 $("pick-input").addEventListener("click", pickFile);
 $("pick-output").addEventListener("click", pickOutput);
+document.querySelectorAll(".tab-btn").forEach((button) => {
+  button.addEventListener("click", () => activateTab(button.dataset.tab));
+});
 $("run").addEventListener("click", run);
 $("run-header").addEventListener("click", runHeader);
 $("restore-plan").addEventListener("click", () => runRestore(false));

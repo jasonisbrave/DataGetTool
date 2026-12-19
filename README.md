@@ -1,6 +1,6 @@
 # DataGetTool
 
-Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理；同时保留 Python + Tkinter 旧版作为兼容入口。
+Windows 数据库备份处理桌面工具。0.2.0 起提供 Tauri/Rust 桌面版，0.2.1 增加还原记录管理与已还原数据库清理，0.2.2 将 SQL Server 设置与还原记录分区置于顶部，数据库还原作为文件处理的可选项；同时保留 Python + Tkinter 旧版作为兼容入口。
 
 ## Tauri/Rust 桌面版（0.2.0）
 

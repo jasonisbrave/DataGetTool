@@ -10,39 +10,44 @@
     <h1>DataGetTool</h1>
     <p>数据库备份处理 · Rust 桌面版</p>
   </header>
+  <nav class="tabs" aria-label="功能分区">
+    <button class="tab-btn active" data-tab="files">文件处理</button>
+    <button class="tab-btn" data-tab="sql-settings">SQL Server 设置</button>
+    <button class="tab-btn" data-tab="records">还原记录 / 清理</button>
+  </nav>
   <main>
-    <section class="card">
-      <label>输入文件</label>
-      <div class="row">
-        <input id="input" readonly placeholder="选择 .bak / .tar / .tar.gz / .tgz / .ba_ / .xml" />
-        <button id="pick-input">选择文件</button>
+    <section id="tab-files" class="tab-view active">
+      <div class="card">
+        <label>输入文件</label>
+        <div class="row">
+          <input id="input" readonly placeholder="选择 .bak / .tar / .tar.gz / .tgz / .ba_ / .xml / .dump" />
+          <button id="pick-input">选择文件</button>
+        </div>
+        <p id="action" class="hint">未选择文件</p>
+        <label>输出目录（TAR/BA_ 可选）</label>
+        <div class="row">
+          <input id="output" readonly placeholder="默认输出到输入文件所在目录" />
+          <button id="pick-output">选择目录</button>
+        </div>
+        <div class="actions">
+          <button id="run" class="primary" disabled>执行</button>
+          <button id="instances">查看 SQL Server 实例</button>
+        </div>
       </div>
-      <p id="action" class="hint">未选择文件</p>
-      <label>输出目录（TAR/BA_ 可选）</label>
-      <div class="row">
-        <input id="output" readonly placeholder="默认输出到输入文件所在目录" />
-        <button id="pick-output">选择目录</button>
-      </div>
-      <div class="actions">
-        <button id="run" class="primary" disabled>执行</button>
-        <button id="instances">查看 SQL Server 实例</button>
-      </div>
-      <details id="header-panel" class="header-panel">
+
+      <p id="restore-hint" class="hint">数据库还原为可选项：选择 .bak 或 .dump 后展开下方区域。</p>
+      <details id="header-panel" class="card panel">
         <summary>SQL Server：读取备份头并生成还原脚本</summary>
+        <p class="hint">使用「SQL Server 设置」中的实例与凭据。</p>
         <div class="grid">
-          <label>实例</label><input id="server" placeholder="留空自动选择兼容实例，如 .\MSSQLSERVER22" />
-          <label>认证</label>
-          <select id="auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
-          <label>用户名</label><input id="user" placeholder="SQL Server 登录时填写" />
-          <label>密码</label><input id="password" type="password" placeholder="SQL Server 登录时填写，不保存" />
           <label>目标库名</label><input id="db-name" placeholder="默认取备份头中的数据库名" />
           <label>数据目录</label><input id="data-dir" placeholder="可选，SQL Server 服务端路径" />
           <label>日志目录</label><input id="log-dir" placeholder="可选，SQL Server 服务端路径" />
         </div>
         <div class="actions"><button id="run-header" disabled>读取备份头</button></div>
       </details>
-      <details id="restore-panel" class="header-panel">
-        <summary>还原数据库（先方案，后确认执行）</summary>
+      <details id="restore-panel" class="card panel">
+        <summary>还原数据库（可选；先方案，后确认执行）</summary>
         <div class="grid">
           <label>目标库名</label><input id="restore-db" placeholder="默认取备份/归档中的数据库名" />
           <label>PG 主机</label><input id="pg-host" value="localhost" />
@@ -50,7 +55,6 @@
           <label>PG 用户名</label><input id="pg-user" value="postgres" />
           <label>PG 密码</label><input id="pg-password" type="password" placeholder="PostgreSQL 密码，不保存" />
           <label>PG bin 目录</label><input id="pg-bin" placeholder="留空自动查找 PostgreSQL 安装目录" />
-          <label>SQL Server 凭据</label><span class="hint">使用上方「读取备份头」面板中的实例、认证、用户名和密码</span>
           <label>覆盖选项</label><label class="check"><input id="restore-replace" type="checkbox" /> 允许覆盖同名数据库（危险）</label>
         </div>
         <div class="actions">
@@ -58,10 +62,29 @@
           <button id="restore-execute" class="danger">确认执行还原</button>
         </div>
       </details>
-      <details id="restored-panel" class="header-panel" open>
-        <summary>还原记录管理 / 清理已还原数据库</summary>
+    </section>
+
+    <section id="tab-sql-settings" class="tab-view">
+      <div class="card">
+        <h2>SQL Server 连接设置</h2>
+        <p class="hint">用于读取备份头、还原和清理已还原数据库；密码不保存。</p>
         <div class="grid">
-          <label>记录</label><select id="restored-select" size="5"></select>
+          <label>实例</label><input id="server" placeholder="留空自动选择兼容实例，如 .\MSSQLSERVER22" />
+          <label>认证</label>
+          <select id="auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
+          <label>用户名</label><input id="user" placeholder="SQL Server 登录时填写" />
+          <label>密码</label><input id="password" type="password" placeholder="SQL Server 登录时填写，不保存" />
+        </div>
+        <p class="hint">PostgreSQL 连接信息在「文件处理 → 还原数据库」中填写。</p>
+      </div>
+    </section>
+
+    <section id="tab-records" class="tab-view">
+      <div id="restored-panel" class="card">
+        <h2>还原记录管理 / 清理已还原数据库</h2>
+        <p class="hint">只处理本工具还原并记录过的数据库；清理前会核对数据库身份。</p>
+        <div class="grid">
+          <label>记录</label><select id="restored-select" size="6"></select>
           <label>认证</label><select id="record-auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
           <label>用户名</label><input id="record-user" placeholder="默认使用记录里的账号" />
           <label>密码</label><input id="record-password" type="password" placeholder="检查/清理时填写，不保存" />
@@ -73,9 +96,10 @@
           <button id="restored-drop" class="danger">清理所选数据库</button>
           <button id="restored-forget">仅移除记录</button>
         </div>
-      </details>
+      </div>
     </section>
-    <section class="card">
+
+    <section class="card result-card">
       <div class="result-head"><strong>结果</strong><span id="status">就绪</span></div>
       <pre id="result">选择一个文件后执行。</pre>
       <div id="extra"></div>
