@@ -1740,26 +1740,83 @@ fn pg_tools_usable(folder: &Path) -> bool {
     folder.join("psql.exe").is_file() && folder.join("pg_restore.exe").is_file()
 }
 
+const PG_TOOLS_MISSING_HINT: &str = "找不到 PostgreSQL 客户端工具 psql / pg_restore：请安装 PostgreSQL 客户端工具（官方安装程序需勾选 Command Line Tools），把其 bin 目录加入 PATH，或在设置中填写客户端目录。";
+
+/// 从「18」「16.4」「9.6」这类文本取主版本号。
+fn pg_major_from_text(text: &str) -> Option<u8> {
+    let digits: String = text.trim().trim_start_matches(|ch: char| !ch.is_ascii_digit()).chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse::<u8>().ok() }
+}
+
+/// 解析 `psql --version` 的输出，如 `psql (PostgreSQL) 18.4`、`psql (PostgreSQL) 9.6.24`、`psql (PostgreSQL) 16.1 (x86_64-w64-mingw64)`。
+fn pg_major_from_version_output(text: &str) -> Option<u8> {
+    let after_name = text.trim().strip_prefix("psql")?.trim_start();
+    let in_parens = after_name.strip_prefix('(')?;
+    let close = in_parens.find(')')?;
+    pg_major_from_text(in_parens[close + 1..].trim_start())
+}
+
+/// 运行 `psql --version` 取主版本号；运行不了就视为不可用。
+fn pg_major_from_psql(bin: &Path) -> Option<u8> {
+    let output = Command::new(bin.join("psql.exe"))
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    pg_major_from_version_output(&text)
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let norm = |path: &Path| path.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+    norm(a) == norm(b)
+}
+
+fn pg_install_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(entries) = fs::read_dir(r"C:\Program Files\PostgreSQL") {
+        roots.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    roots
+}
+
+/// 自动查找客户端工具：显式目录 → `C:\Program Files\PostgreSQL\<版本>\bin` → `PATH` 中同时有 psql.exe 和 pg_restore.exe 的目录。
 fn find_pg_bin(explicit: &str, prefer_major: u8) -> Option<PathBuf> {
     if !explicit.trim().is_empty() {
         let folder = PathBuf::from(explicit);
         return pg_tools_usable(&folder).then_some(folder);
     }
-    let mut roots = Vec::new();
-    if let Ok(entries) = fs::read_dir(r"C:\Program Files\PostgreSQL") {
-        roots.extend(entries.flatten().map(|entry| entry.path()));
-    }
-    let mut candidates: Vec<(u8, u8, PathBuf)> = Vec::new();
-    for root in roots {
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH").map(|value| env::split_paths(&value).collect()).unwrap_or_default();
+    find_pg_bin_in(&pg_install_roots(), &path_dirs, prefer_major, pg_major_from_psql)
+}
+
+/// 候选排序：与目标服务器同大版本的优先，其次大版本高的；同版本时安装目录优先于 PATH，PATH 内按先后顺序。
+/// PATH 目录的版本由 `probe_major` 给出（给不出版本的跳过），已在安装目录中出现过的不再探测。
+fn find_pg_bin_in(install_roots: &[PathBuf], path_dirs: &[PathBuf], prefer_major: u8, probe_major: impl Fn(&Path) -> Option<u8>) -> Option<PathBuf> {
+    // (与目标同大版本, 大版本, 是否安装目录, 先后顺序)
+    let mut candidates: Vec<(u8, u8, bool, usize, PathBuf)> = Vec::new();
+    for root in install_roots {
         let bin = root.join("bin");
         if !pg_tools_usable(&bin) {
             continue;
         }
-        let major = root.file_name().and_then(|name| name.to_str()).and_then(|name| name.trim_start_matches(|c: char| !c.is_ascii_digit()).split('.').next()).and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
-        candidates.push((if prefer_major != 0 && major == prefer_major { 1 } else { 0 }, major, bin));
+        let major = root.file_name().and_then(|name| name.to_str()).and_then(pg_major_from_text).unwrap_or(0);
+        let order = candidates.len();
+        candidates.push((u8::from(prefer_major != 0 && major == prefer_major), major, true, order, bin));
     }
-    candidates.sort_by_key(|(preferred, major, _)| (*preferred, *major));
-    candidates.pop().map(|(_, _, path)| path)
+    for dir in path_dirs {
+        if !dir.is_absolute() || !pg_tools_usable(dir) || candidates.iter().any(|(_, _, _, _, bin)| same_folder(bin, dir)) {
+            continue;
+        }
+        let Some(major) = probe_major(dir) else { continue };
+        let order = candidates.len();
+        candidates.push((u8::from(prefer_major != 0 && major == prefer_major), major, false, order, dir.to_path_buf()));
+    }
+    candidates.sort_by_key(|(preferred, major, install, order, _)| (*preferred, *major, *install, *order));
+    candidates.pop().map(|(_, _, _, _, bin)| bin)
 }
 
 fn pg_env(password: &str, base: &[(String, String)]) -> Vec<(String, String)> {
@@ -1873,9 +1930,23 @@ fn pg_archive_info(bin: &Path, path: &Path) -> Result<Value, String> {
     Ok(Value::Object(info))
 }
 
+fn pg_database_state_sql(database: &str, client_only: bool) -> String {
+    // 只数客户端连接：刚还原完 autovacuum 会进新库做 VACUUM ANALYZE，它不挡 DROP DATABASE（服务端会让它自行退出），不算「正在使用」。
+    let filter = if client_only { " AND a.backend_type = 'client backend'" } else { "" };
+    format!("SELECT d.oid, pg_catalog.pg_get_userbyid(d.datdba), pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname)), (SELECT count(*) FROM pg_catalog.pg_stat_activity a WHERE a.datname = d.datname{filter}) FROM pg_catalog.pg_database d WHERE d.datname = {};", pg_quote_literal(database))
+}
+
+fn pg_missing_backend_type(error: &str) -> bool {
+    // pg_stat_activity.backend_type 自 PostgreSQL 9.6 起才有；报错文本随服务器语言变化，但列名一定在里面。
+    error.contains("backend_type")
+}
+
 fn pg_database_state(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str) -> Result<Option<Value>, String> {
-    let sql = format!("SELECT d.oid, pg_catalog.pg_get_userbyid(d.datdba), pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(d.datname)), (SELECT count(*) FROM pg_catalog.pg_stat_activity a WHERE a.datname = d.datname) FROM pg_catalog.pg_database d WHERE d.datname = {};", pg_quote_literal(database));
-    let row = pg_scalar(bin, host, port, user, password, "postgres", &sql)?;
+    let row = match pg_scalar(bin, host, port, user, password, "postgres", &pg_database_state_sql(database, true)) {
+        Ok(row) => row,
+        Err(error) if pg_missing_backend_type(&error) => pg_scalar(bin, host, port, user, password, "postgres", &pg_database_state_sql(database, false))?,
+        Err(error) => return Err(error),
+    };
     if row.is_empty() {
         return Ok(None);
     }
@@ -2090,6 +2161,30 @@ fn identity_ok(record: &Value, current: &Value) -> Option<bool> {
     }
 }
 
+/// 目标库状态查询（编号、创建时间、状态、占用它的用户会话数）。
+/// SQL Server 2008 / 2008 R2 的 sys.dm_exec_sessions 没有 database_id 列（2012 才加入），
+/// 旧实例改用 sys.sysprocesses.dbid 判断会话所在的库；是否为用户会话仍看 is_user_process。
+fn sqlserver_database_state_sql(database: &str, legacy_sessions: bool) -> String {
+    let sessions = if legacy_sessions {
+        "(SELECT count(*) FROM sys.sysprocesses p JOIN sys.dm_exec_sessions s ON s.session_id = p.spid WHERE p.dbid = d.database_id AND p.ecid = 0 AND s.is_user_process = 1 AND s.session_id <> @@SPID)"
+    } else {
+        "(SELECT count(*) FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID)"
+    };
+    format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created, state_desc, {sessions} AS connections FROM sys.databases d WHERE name = {}", tsql_literal(database))
+}
+
+/// 新旧实例的报错（中文「列名 'database_id' 无效」、英文 Invalid column name）都带着这一列名。
+fn missing_session_database_column(error: &str) -> bool {
+    error.contains("database_id")
+}
+
+fn query_sqlserver_database_state(connection: &odbc_api::Connection<'_>, database: &str, timeout: u32) -> Result<Vec<Value>, String> {
+    match odbc_query(connection, &sqlserver_database_state_sql(database, false), timeout) {
+        Err(error) if missing_session_database_column(&error) => odbc_query(connection, &sqlserver_database_state_sql(database, true), timeout),
+        other => other,
+    }
+}
+
 fn command_restored(args: &[String]) -> AppResult<Value> {
     let subcommand = args.first().map(String::as_str).unwrap_or("list");
     if subcommand == "list" {
@@ -2118,7 +2213,7 @@ fn command_restored(args: &[String]) -> AppResult<Value> {
         let connection_string = sql_connection_string(&driver, &server, &auth, &user, &password);
         let environment = Environment::new().map_err(|error| AppError::internal(format!("初始化 ODBC 失败：{error}")))?;
         let connection = environment.connect_with_connection_string(&connection_string, ConnectionOptions { login_timeout_sec: Some(timeout), ..Default::default() }).map_err(|error| AppError { code: "SQL_CONNECT_FAILED", message: format!("无法连接 {server}：{error}"), exit_code: 6 })?;
-        let state_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created, state_desc, (SELECT count(*) FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID) AS connections FROM sys.databases d WHERE name = {}", tsql_literal(&database)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询数据库失败：{error}"), exit_code: 6 })?;
+        let state_rows = query_sqlserver_database_state(&connection, &database, timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询数据库失败：{error}"), exit_code: 6 })?;
         let existing = state_rows.first().cloned();
         let identity_current = existing.as_ref().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or(Value::Null);
         let verified = identity_ok(&record, &identity_current);
@@ -2165,7 +2260,7 @@ fn command_restored(args: &[String]) -> AppResult<Value> {
         Some((host, port)) if port.parse::<u16>().is_ok() => (host.to_string(), port.parse::<u16>().unwrap_or(5432)),
         _ => return Err(AppError { code: "NOT_RECORDED", message: format!("无法解析 PostgreSQL 地址：{server}"), exit_code: 2 }),
     };
-    let pg_bin = find_pg_bin(&arg_value(args, "--pg-bin").unwrap_or_default(), 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具。".into(), exit_code: 2 })?;
+    let pg_bin = find_pg_bin(&arg_value(args, "--pg-bin").unwrap_or_default(), 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
     let state = pg_database_state(&pg_bin, &host, port, &user, &password, &database).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error, exit_code: 2 })?;
     let current_identity = if let Some(state) = &state {
         let marker_sql = format!("SELECT COALESCE(pg_catalog.shobj_description(d.oid, 'pg_database'), '') FROM pg_catalog.pg_database d WHERE d.datname = {};", pg_quote_literal(&database));
@@ -2519,7 +2614,7 @@ fn command_pg_info(args: &[String]) -> AppResult<Value> {
         return Err(AppError::input("不是 PostgreSQL 归档文件（文件头应为 PGDMP）"));
     }
     let explicit_bin = arg_value(args, "--pg-bin").unwrap_or_default();
-    let bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具 psql / pg_restore。".into(), exit_code: 2 })?;
+    let bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
     let archive = pg_archive_info(&bin, &path).map_err(|error| AppError { code: "PG_ARCHIVE_UNREADABLE", message: error, exit_code: 2 })?;
     Ok(json!({
         "ok": true,
@@ -2544,12 +2639,12 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
     let replace = args.iter().any(|arg| arg == "--replace");
     let yes = args.iter().any(|arg| arg == "--yes");
     let explicit_bin = arg_value(args, "--pg-bin").unwrap_or_default();
-    let probe_bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到 PostgreSQL 客户端工具 psql / pg_restore。".into(), exit_code: 2 })?;
+    let probe_bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
     let version_row = pg_scalar(&probe_bin, &host, port, &user, &password, "postgres", "SELECT current_setting('server_version'), current_setting('server_version_num')::int / 10000;").map_err(|error| AppError { code: "PG_CONNECT_FAILED", message: format!("无法连接 PostgreSQL {host}:{port}：{error}"), exit_code: 2 })?;
     let mut parts = version_row.splitn(2, '|');
     let server_version = parts.next().unwrap_or("").trim().to_string();
     let server_major = parts.next().and_then(|value| value.trim().parse::<u8>().ok()).unwrap_or_else(|| server_version.split('.').next().and_then(|value| value.parse::<u8>().ok()).unwrap_or(0));
-    let bin = find_pg_bin(&explicit_bin, server_major).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: "找不到与服务器版本匹配的 PostgreSQL 客户端工具。".into(), exit_code: 2 })?;
+    let bin = find_pg_bin(&explicit_bin, server_major).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
     let archive = pg_archive_info(&bin, &path).map_err(|error| AppError { code: "PG_ARCHIVE_UNREADABLE", message: error, exit_code: 2 })?;
     let archive_db = archive.get("source_db").and_then(Value::as_str).unwrap_or("");
     let db_name = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if archive_db.is_empty() { path.file_stem().and_then(|value| value.to_str()).unwrap_or("restored").to_string() } else { archive_db.to_string() });
@@ -2668,6 +2763,21 @@ mod tests {
     }
 
     #[test]
+    fn database_state_query_falls_back_to_sysprocesses_on_old_sql_server() {
+        let modern = sqlserver_database_state_sql("UFDATA_003_2021", false);
+        assert!(modern.contains("s.database_id = d.database_id AND s.is_user_process = 1"), "{modern}");
+        assert!(!modern.contains("sysprocesses"), "{modern}");
+        let legacy = sqlserver_database_state_sql("UFDATA_003_2021", true);
+        assert!(legacy.contains("p.dbid = d.database_id AND p.ecid = 0 AND s.is_user_process = 1"), "{legacy}");
+        assert!(!legacy.contains("s.database_id"), "{legacy}");
+        assert!(legacy.contains("state_desc, ") && legacy.ends_with("WHERE name = N'UFDATA_003_2021'"), "{legacy}");
+        // 新旧实例的报错都应触发回退；其它错误不能误判。
+        assert!(missing_session_database_column("State: 42S22, Native error: 207, Message: [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]列名 'database_id' 无效。"));
+        assert!(missing_session_database_column("Invalid column name 'database_id'."));
+        assert!(!missing_session_database_column("ODBC emitted an error calling 'SQLConnect': 登录失败。"));
+    }
+
+    #[test]
     fn parse_positions_accepts_list_and_rejects_bad_values() {
         assert_eq!(parse_positions(None).unwrap(), None);
         assert_eq!(parse_positions(Some("3,1")).unwrap(), Some(vec![3, 1]));
@@ -2770,6 +2880,79 @@ mod tests {
         assert!(error.message.contains("UFDATA_003_2016.bak"), "{}", error.message);
         assert!(error.message.contains("说明.txt"), "{}", error.message);
         assert!(!error.message.contains("2015"), "{}", error.message);
+    }
+
+    #[test]
+    fn pg_database_state_counts_only_client_connections() {
+        // autovacuum 后台进程不算占用：只数 backend_type = 'client backend'
+        let client_only = pg_database_state_sql("dgt_probe", true);
+        assert!(client_only.contains("a.datname = d.datname AND a.backend_type = 'client backend'"), "{client_only}");
+        // PostgreSQL 9.6 以前没有 backend_type 列，退回原来的全量计数
+        let legacy = pg_database_state_sql("dgt_probe", false);
+        assert!(legacy.contains("a.datname = d.datname)"), "{legacy}");
+        assert!(!legacy.contains("backend_type"), "{legacy}");
+        // 库名按字面量转义
+        let quoted = pg_database_state_sql("it's", true);
+        assert!(quoted.ends_with("WHERE d.datname = 'it''s';"), "{quoted}");
+        // 只有「列不存在」才退回；连接失败等其它错误原样上抛
+        assert!(pg_missing_backend_type("ERROR:  column a.backend_type does not exist"));
+        assert!(pg_missing_backend_type("错误:  字段 a.backend_type 不存在"));
+        assert!(!pg_missing_backend_type("ERROR:  connection refused"));
+        assert!(!pg_missing_backend_type("ERROR:  permission denied for database postgres"));
+    }
+
+    #[test]
+    fn pg_major_from_version_output_reads_major_version() {
+        assert_eq!(pg_major_from_version_output("psql (PostgreSQL) 18.4"), Some(18));
+        assert_eq!(pg_major_from_version_output("psql (PostgreSQL) 9.6.24\r\n"), Some(9));
+        assert_eq!(pg_major_from_version_output("psql (PostgreSQL) 16.1 (x86_64-w64-mingw64)"), Some(16));
+        assert_eq!(pg_major_from_version_output(""), None);
+        assert_eq!(pg_major_from_version_output("无法启动此程序"), None);
+        assert_eq!(pg_major_from_version_output("pg_restore (PostgreSQL) 18.4"), None);
+        assert_eq!(pg_major_from_text("18"), Some(18));
+        assert_eq!(pg_major_from_text("16.4"), Some(16));
+        assert_eq!(pg_major_from_text("9.6"), Some(9));
+        assert_eq!(pg_major_from_text("bin"), None);
+    }
+
+    #[test]
+    fn find_pg_bin_in_prefers_matching_major_then_install_dir_then_path() {
+        let root = std::env::temp_dir().join(format!("dgt-pgbin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tools = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            for name in ["psql.exe", "pg_restore.exe"] {
+                fs::write(dir.join(name), b"").unwrap();
+            }
+        };
+        tools(&root.join("17").join("bin"));
+        tools(&root.join("18").join("bin"));
+        tools(&root.join("path-pg16"));
+        tools(&root.join("path-dup17"));
+        tools(&root.join("path-broken"));
+        fs::create_dir_all(root.join("path-psql-only")).unwrap();
+        fs::write(root.join("path-psql-only").join("psql.exe"), b"").unwrap();
+        let installs = vec![root.join("17"), root.join("18")];
+        // 最后一项与安装目录 18 的 bin 相同：应当直接复用，不再探测
+        let path_dirs = vec![root.join("path-psql-only"), root.join("path-broken"), root.join("path-pg16"), root.join("path-dup17"), root.join("18").join("bin")];
+        let probe = |dir: &Path| match dir.file_name().and_then(|name| name.to_str()) {
+            Some("path-broken") => None,
+            Some("path-pg16") => Some(16),
+            Some("path-dup17") => Some(17),
+            other => panic!("不应探测这个目录：{other:?}"),
+        };
+        // 与目标同大版本优先：服务器是 16 时，PATH 里的 16 胜过安装目录里的 18
+        assert_eq!(find_pg_bin_in(&installs, &path_dirs, 16, probe).as_deref(), Some(root.join("path-pg16").as_path()));
+        // 同为 17：安装目录优先于 PATH
+        assert_eq!(find_pg_bin_in(&installs, &path_dirs, 17, probe).as_deref(), Some(root.join("17").join("bin").as_path()));
+        // 不知道服务器版本：取大版本最高的安装目录
+        assert_eq!(find_pg_bin_in(&installs, &path_dirs, 0, probe).as_deref(), Some(root.join("18").join("bin").as_path()));
+        // 没有安装目录：用 PATH 里能探测出版本、版本最高的目录
+        assert_eq!(find_pg_bin_in(&[], &path_dirs[..4], 0, probe).as_deref(), Some(root.join("path-dup17").as_path()));
+        // PATH 里只有缺文件或跑不起来的目录：视为找不到
+        assert_eq!(find_pg_bin_in(&[], &[root.join("path-psql-only"), root.join("path-broken")], 0, probe), None);
+        assert_eq!(find_pg_bin_in(&[], &[], 0, probe), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

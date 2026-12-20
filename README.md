@@ -1,13 +1,13 @@
 # DataGetTool
 
-Windows 数据库备份处理桌面工具（Rust + Tauri 便携版）。当前版本：0.2.6。
+Windows 数据库备份处理桌面工具（Rust + Tauri 便携版）。当前版本：0.2.7。
 
 ## 下载与运行
 
 仅提供免安装便携版，不提供安装包。
 
 - 最新版下载：[GitHub Releases](https://github.com/jasonisbrave/DataGetTool/releases/latest)
-- 下载 `DataGetTool-0.2.6-portable.zip`，解压后双击 `DataGetTool.exe` 运行；界面顶部会显示当前版本号。
+- 下载 `DataGetTool-0.2.7-portable.zip`，解压后双击 `DataGetTool.exe` 运行；界面顶部会显示当前版本号。
 
 解压后的目录结构：
 
@@ -50,7 +50,7 @@ rust\
 只保留两项连接设置，修改后自动保存；密码默认不保存，需要时勾选「记住密码」：
 
 - **SQL Server**：实例（留空自动选择兼容实例）、认证方式（Windows 集成认证 / SQL Server 账号）、用户名、密码。
-- **PostgreSQL**：主机、端口、用户名、密码、客户端工具目录（留空自动查找 `C:\Program Files\PostgreSQL\<版本>\bin`）。
+- **PostgreSQL**：主机、端口、用户名、密码、客户端工具目录（留空自动查找 `C:\Program Files\PostgreSQL\<版本>\bin`，以及 `PATH` 中同时含 `psql.exe` 和 `pg_restore.exe` 的目录）。
 
 密码默认只在本次运行中使用。勾选密码框旁的「记住密码」后，保存设置时密码用当前 Windows 账号的 DPAPI 加密，写入 `rust\DataGetTool-settings.json`（字段 `password_dpapi` / `pg_password_dpapi`，文件里不出现明文），下次启动自动回填；取消勾选即删除已保存的密文。密文通常只能在同一台电脑的同一 Windows 账号下解开，换电脑或换 Windows 账号后需要重新输入。其余设置保存在同一个文件。
 
@@ -76,10 +76,15 @@ rust\
 ## PostgreSQL 还原说明
 
 - 针对 `pg_dump -Fc` 生成的 `.dump`（文件头 `PGDMP`，TAR 解包得到的也是这种文件）。
-- 需要本机安装 PostgreSQL 客户端工具 `psql` / `pg_restore`，默认在 `C:\Program Files\PostgreSQL\<版本>\bin` 查找，优先使用与目标服务器同大版本的客户端；找不到时可在设置中填写客户端目录。
+- 需要本机有 PostgreSQL 客户端工具 `psql` / `pg_restore`：用官方安装程序装 PostgreSQL 时保留勾选「Command Line Tools」组件即可（默认勾选；只连远程服务器的话可以只装这一项，不装服务器）。「客户端目录」留空时按以下顺序自动查找：
+  - `C:\Program Files\PostgreSQL\<版本>\bin`（官方安装程序的默认位置）；
+  - `PATH` 环境变量中同时含 `psql.exe` 和 `pg_restore.exe` 的目录。客户端装在其它盘或用免安装版时，把它的 `bin` 目录加入 `PATH` 即可，改完需要重启 DataGetTool。
+
+  多个候选时优先使用与目标服务器同大版本的客户端，其次大版本高的；同版本时安装目录优先于 `PATH`。也可以在设置中直接填写「客户端目录」。
 - 直接还原时先连接数据库给出方案（服务器版本、同名库是否存在），确认后执行：需要时先删除同名库（`DROP DATABASE ... WITH (FORCE)`），再 `CREATE DATABASE ... TEMPLATE template0`，然后用 `pg_restore --no-owner --no-privileges` 导入。
 - 同名库已存在时会单独弹框确认覆盖，原有数据无法恢复。归档中的属主和权限不迁移，所有对象归执行还原的用户所有。
 - 还原成功后记录数据库 oid，并在数据库注释写入 `DataGetTool-restore:...` 标记，供清理时核对身份。密码通过环境变量 `PGPASSWORD` 传给子进程，不进命令行和日志。
+- 清理时的「连接数」只统计客户端连接：刚还原完时 PostgreSQL 在后台对新库做 autovacuum，不算占用，不需要强制删除。
 
 ## 压缩 / 加密备份（MSSQLBAK）
 

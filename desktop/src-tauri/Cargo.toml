@@ -1,6 +1,6 @@
 [package]
 name = "datagettool-desktop"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 description = "DataGetTool desktop (Tauri/Rust migration)"
 license = "MIT"

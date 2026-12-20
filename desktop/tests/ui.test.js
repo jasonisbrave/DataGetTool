@@ -81,7 +81,7 @@ function createElement(tag) {
 }
 
 const BOOTSTRAP = {
-  app_version: () => "0.2.6",
+  app_version: () => "0.2.7",
   load_settings: () => "{}",
   restored_list: () => '{"records":[]}',
   initial_files: () => [],

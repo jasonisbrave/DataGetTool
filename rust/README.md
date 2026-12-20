@@ -31,7 +31,7 @@ pg-info  --path X.dump [--pg-bin DIR]
 
 - SQL Server `header`：本机 ODBC Driver 17/18；
 - SQL Server `restore`：本机 `sqlcmd.exe`（可通过 `DATAGETTOOL_SQLCMD` 指定）；
-- PostgreSQL `restore`：本机 `psql.exe` / `pg_restore.exe`（可用 `--pg-bin` 指定）。
+- PostgreSQL `restore`：本机 `psql.exe` / `pg_restore.exe`，依次在 `--pg-bin` 指定目录、`C:\Program Files\PostgreSQL\<版本>\bin`、`PATH` 中查找，优先使用与目标服务器同大版本的客户端。
 
 不再需要 `datagettool_cli.py` 作为代理（Python 实现已归档到仓库的 `archive\python\`）。
 
