@@ -20,9 +20,12 @@
       <div class="card">
         <label>输入文件</label>
         <div class="row">
-          <input id="input" readonly placeholder="选择或拖入 .bak / .tar / .tar.gz / .tgz / .ba_ / .xml / .dump" />
+          <input id="input" readonly placeholder="选择或拖入文件，可一次选择多个同类型文件（.bak / .tar / .tar.gz / .tgz / .ba_ / .xml / .dump）" />
           <button id="pick-input">选择文件</button>
+          <button id="pick-folder">选择文件夹</button>
+          <button id="clear-input">清空</button>
         </div>
+        <ul id="file-list" class="file-list" hidden></ul>
         <p id="action" class="hint">未选择文件</p>
         <label>输出目录（TAR/BA_ 可选）</label>
         <div class="row">
@@ -32,31 +35,33 @@
         <div class="actions">
           <button id="run" class="primary" disabled>执行</button>
         </div>
-        <p class="hint">也可以把文件拖到窗口或程序图标上，拖入后会自动开始处理。</p>
+        <p class="hint">拖入 1 个文件会立即处理；拖入多个同类文件（或文件夹）会先列出清单，点击「执行」后逐个处理并汇总结果。</p>
       </div>
     </section>
 
     <section id="tab-settings" class="tab-view">
       <div class="card">
         <h2>SQL Server</h2>
-        <p class="hint">用于读取备份头、还原和清理已还原数据库；密码不保存，其他设置修改后自动保存。</p>
+        <p class="hint">用于读取备份头、还原和清理已还原数据库；设置修改后自动保存，密码默认不保存。</p>
         <div class="grid">
           <label>实例</label><input id="server" placeholder="留空自动选择兼容实例，如 .\MSSQLSERVER22" />
           <label>认证</label>
           <select id="auth"><option value="windows">Windows 集成认证</option><option value="sql">SQL Server 账号</option></select>
           <label>用户名</label><input id="user" placeholder="SQL Server 登录时填写" />
-          <label>密码</label><input id="password" type="password" placeholder="SQL Server 登录时填写，不保存" />
+          <label>密码</label><input id="password" type="password" placeholder="SQL Server 登录时填写" autocomplete="off" />
+          <label>记住密码</label><label class="check"><input id="remember-password" type="checkbox" /> 用当前 Windows 账号加密后保存</label>
         </div>
       </div>
 
       <div class="card">
         <h2>PostgreSQL</h2>
-        <p class="hint">用于还原 .dump 和清理已还原的 PostgreSQL 数据库；密码不保存，其他设置修改后自动保存。</p>
+        <p class="hint">用于还原 .dump 和清理已还原的 PostgreSQL 数据库；设置修改后自动保存，密码默认不保存。</p>
         <div class="grid">
           <label>主机</label><input id="pg-host" value="localhost" />
           <label>端口</label><input id="pg-port" value="5432" />
           <label>用户名</label><input id="pg-user" value="postgres" />
-          <label>密码</label><input id="pg-password" type="password" placeholder="PostgreSQL 密码，不保存" />
+          <label>密码</label><input id="pg-password" type="password" placeholder="PostgreSQL 密码" autocomplete="off" />
+          <label>记住密码</label><label class="check"><input id="remember-pg-password" type="checkbox" /> 用当前 Windows 账号加密后保存</label>
           <label>客户端目录</label><input id="pg-bin" placeholder="留空自动查找 PostgreSQL 安装目录" />
         </div>
       </div>
@@ -86,6 +91,22 @@
       <div id="extra"></div>
     </section>
   </main>
+
+  <div id="set-picker" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="set-picker-title">
+    <div class="modal-card">
+      <h2 id="set-picker-title">选择要还原的备份集</h2>
+      <p id="set-picker-hint" class="hint"></p>
+      <div class="modal-toolbar">
+        <button id="set-picker-all">全选</button>
+        <button id="set-picker-none">清空</button>
+      </div>
+      <div id="set-picker-list" class="record-list"></div>
+      <div class="actions">
+        <button id="set-picker-cancel">取消</button>
+        <button id="set-picker-ok" class="primary">确定</button>
+      </div>
+    </div>
+  </div>
   <script src="main.js"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@ use regex::Regex;
 use odbc_api::buffers::TextRowSet;
 use odbc_api::{ConnectionOptions, Cursor, Environment, ResultSetMetadata};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -55,6 +55,13 @@ fn main() -> ExitCode {
         "tar" => command_tar(&args[1..]),
         "ba" => command_ba(&args[1..]),
         "xml" => command_xml(&args[1..]),
+        "batch" => match command_batch(&args[1..]) {
+            Ok(value) => {
+                println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "{\"ok\":false,\"error\":{\"code\":\"INTERNAL\",\"message\":\"serialize failed\"}}".into()));
+                return if value.get("ok").and_then(Value::as_bool) == Some(true) { ExitCode::SUCCESS } else { ExitCode::from(2) };
+            }
+            Err(error) => Err(error),
+        },
         "instances" => command_instances(&args[1..]),
         "header" => command_header(&args[1..]),
         "restore" => command_restore(&args[1..]),
@@ -83,6 +90,7 @@ fn print_usage() {
            tar --path X.tar|.tar.gz|.tgz [--out DIR]\n\
            ba --path X.ba_ [--out DIR]\n\
            xml | instances | header | restore | pg-info\n\
+           batch --type xml|tar|ba --path A [--path B ...] [--out DIR]\n\
          Output is one JSON document; exit code 0=ok, non-zero=error."
     );
 }
@@ -99,6 +107,25 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
         index += 1;
     }
     None
+}
+
+fn arg_values(args: &[String], name: &str) -> Vec<String> {
+    let prefix = format!("{}=", name);
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == name {
+            if let Some(value) = args.get(index + 1) {
+                values.push(value.clone());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = args[index].strip_prefix(&prefix) {
+            values.push(value.to_string());
+        }
+        index += 1;
+    }
+    values
 }
 
 fn clean_path(path: PathBuf) -> PathBuf {
@@ -592,21 +619,26 @@ fn command_tar(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("tar 需要 --path"))?;
     let source = require_file(&value, "TAR 文件")?;
     let output = output_dir(args, &source)?;
+    tar_one(&source, &output)
+}
+
+fn tar_one(source: &Path, output: &Path) -> AppResult<Value> {
+    fs::create_dir_all(output).map_err(|error| AppError::input(format!("创建输出目录失败：{error}")))?;
     let lower = source.file_name().and_then(|name| name.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut logs = Vec::new();
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(&source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
+        let file = File::open(source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
         let decoder = GzDecoder::new(file);
-        unpack_tar(decoder, &output, &mut logs)?;
+        unpack_tar(decoder, output, &mut logs)?;
         logs.insert(0, "已解压 gzip 外层".into());
     } else if lower.ends_with(".tar") {
-        let file = File::open(&source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
-        unpack_tar(file, &output, &mut logs)?;
+        let file = File::open(source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
+        unpack_tar(file, output, &mut logs)?;
     } else {
         return Err(AppError::input("只支持 .tar / .tar.gz / .tgz"));
     }
     let mut dumps = Vec::new();
-    collect_files(&output, &mut dumps, &|path| path.extension().and_then(|value| value.to_str()).map(|value| value.eq_ignore_ascii_case("dump")).unwrap_or(false));
+    collect_files(output, &mut dumps, &|path| path.extension().and_then(|value| value.to_str()).map(|value| value.eq_ignore_ascii_case("dump")).unwrap_or(false));
     dumps.sort();
     logs.push(format!("找到 {} 个 .dump 文件", dumps.len()));
     Ok(json!({
@@ -618,17 +650,25 @@ fn command_tar(args: &[String]) -> AppResult<Value> {
     }))
 }
 
-fn output_dir(args: &[String], source: &Path) -> AppResult<PathBuf> {
-    let raw = arg_value(args, "--out").unwrap_or_default();
-    let output = if raw.is_empty() {
-        source.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
-    } else {
-        fs::canonicalize(&raw).map(|path| clean_path(path)).map_err(|_| AppError::input(format!("输出目录不存在：{raw}")))?
-    };
+fn resolve_out(raw: &str) -> AppResult<PathBuf> {
+    let output = fs::canonicalize(raw).map(|path| clean_path(path)).map_err(|_| AppError::input(format!("输出目录不存在：{raw}")))?;
     if !output.is_dir() {
         return Err(AppError::input(format!("输出目录不存在：{}", output.display())));
     }
     Ok(output)
+}
+
+fn output_dir(args: &[String], source: &Path) -> AppResult<PathBuf> {
+    let raw = arg_value(args, "--out").unwrap_or_default();
+    if raw.is_empty() {
+        let output = source.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        if !output.is_dir() {
+            return Err(AppError::input(format!("输出目录不存在：{}", output.display())));
+        }
+        Ok(output)
+    } else {
+        resolve_out(&raw)
+    }
 }
 
 fn unpack_tar<R: Read>(reader: R, output: &Path, logs: &mut Vec<String>) -> AppResult<()> {
@@ -651,6 +691,93 @@ fn unpack_tar<R: Read>(reader: R, output: &Path, logs: &mut Vec<String>) -> AppR
     Ok(())
 }
 
+fn read_magic(path: &Path) -> AppResult<Vec<u8>> {
+    let mut magic = Vec::with_capacity(6);
+    File::open(path)
+        .map_err(|error| AppError::input(format!("读取文件头失败：{error}")))?
+        .take(6)
+        .read_to_end(&mut magic)
+        .map_err(|error| AppError::input(format!("读取文件头失败：{error}")))?;
+    Ok(magic)
+}
+
+fn sevenz_error(error: sevenz_rust2::Error) -> AppError {
+    use sevenz_rust2::Error;
+    let message = match &error {
+        Error::PasswordRequired => "7z 文件带密码加密，暂不支持".to_string(),
+        Error::MaybeBadPassword(_) => "7z 密码错误".to_string(),
+        Error::ChecksumVerificationFailed => "7z 数据校验失败，文件可能已损坏".to_string(),
+        Error::Io(inner, context) if context.is_empty() => format!("7z 读写失败：{inner}"),
+        Error::Io(inner, context) => format!("7z 读写失败：{context}：{inner}"),
+        Error::FileOpen(inner, name) => format!("打开 7z 文件失败：{name}：{inner}"),
+        Error::UnsupportedCompressionMethod(method) => format!("7z 使用了不支持的压缩算法：{method}"),
+        Error::Unsupported(reason) => format!("不支持的 7z 文件：{reason}"),
+        Error::Other(reason) => format!("7z 解压失败：{reason}"),
+        _ => format!("7z 解压失败：{error:?}"),
+    };
+    AppError::input(message)
+}
+
+/// 只含 `.`、`/`、`\` 的目录条目指的是解压目标目录本身。
+fn names_archive_root(name: &str) -> bool {
+    name.chars().all(|character| matches!(character, '.' | '/' | '\\'))
+}
+
+struct SevenZEntry {
+    name: String,
+    size: u64,
+    has_stream: bool,
+    is_directory: bool,
+}
+
+/// 解压 7z 归档到 `extract_dir`，返回归档内的文件数。
+///
+/// 解压后按归档清单逐个核对：每个条目都要落盘，带数据的条目大小必须一致。压缩库历史上会在
+/// “目录条目夹在文件中间”的归档上不报错地漏掉末尾文件，所以不能凭解压函数返回成功就认定完整。
+fn unpack_7z(source: &Path, extract_dir: &Path) -> AppResult<usize> {
+    let mut reader = sevenz_rust2::ArchiveReader::open(source, sevenz_rust2::Password::empty()).map_err(sevenz_error)?;
+    let expected: Vec<SevenZEntry> = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| !entry.is_anti_item)
+        .map(|entry| SevenZEntry { name: entry.name.clone(), size: entry.size, has_stream: entry.has_stream, is_directory: entry.is_directory })
+        .collect();
+    reader
+        .for_each_entries(|entry, data| {
+            if entry.is_directory() && names_archive_root(entry.name()) {
+                return Ok(true);
+            }
+            let path = sevenz_rust2::safe_join(extract_dir, entry.name())?;
+            sevenz_rust2::default_entry_extract_fn(entry, data, &path)
+        })
+        .map_err(sevenz_error)?;
+    verify_sevenz(&expected, extract_dir)
+}
+
+/// 按归档清单核对解压结果，返回文件数：每个条目都要落盘，带数据的条目大小必须一致。
+fn verify_sevenz(expected: &[SevenZEntry], extract_dir: &Path) -> AppResult<usize> {
+    let mut files = 0usize;
+    let mut missing = Vec::new();
+    for entry in expected {
+        let path = sevenz_rust2::safe_join(extract_dir, &entry.name).map_err(sevenz_error)?;
+        let intact = match fs::metadata(&path) {
+            Ok(metadata) if entry.is_directory => metadata.is_dir(),
+            Ok(metadata) => metadata.is_file() && (!entry.has_stream || metadata.len() == entry.size),
+            Err(_) => false,
+        };
+        if intact {
+            files += usize::from(!entry.is_directory);
+        } else {
+            missing.push(entry.name.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(AppError::input(format!("7z 解压结果与归档清单不符（缺少或大小不一致）：{}", missing.iter().take(5).copied().collect::<Vec<_>>().join("、"))));
+    }
+    Ok(files)
+}
+
 fn base_name(source: &Path) -> String {
     let name = source.file_name().and_then(|value| value.to_str()).unwrap_or("archive");
     if name.to_ascii_lowercase().ends_with(".ba_") {
@@ -664,22 +791,27 @@ fn command_ba(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("ba 需要 --path"))?;
     let source = require_file(&value, "BA_ 文件")?;
     let output = output_dir(args, &source)?;
-    let base = base_name(&source);
+    ba_one(&source, &output)
+}
+
+fn ba_one(source: &Path, output: &Path) -> AppResult<Value> {
+    let base = base_name(source);
     let extract_dir = output.join(format!("{base}_extracted"));
     let mut logs = vec![format!("文件：{}", source.file_name().and_then(|value| value.to_str()).unwrap_or("")), format!("输出：{}", extract_dir.display())];
-    let magic = fs::read(&source).map_err(|error| AppError::input(format!("读取 BA_ 失败：{error}")))?;
+    let magic = read_magic(source)?;
     if magic.starts_with(b"\x1f\x8b") {
         fs::create_dir_all(&extract_dir).map_err(|error| AppError::input(format!("创建输出目录失败：{error}")))?;
-        let mut decoder = GzDecoder::new(File::open(&source).map_err(|error| AppError::input(error.to_string()))?);
+        let mut decoder = GzDecoder::new(File::open(source).map_err(|error| AppError::input(error.to_string()))?);
         let mut target = File::create(extract_dir.join(&base)).map_err(|error| AppError::input(error.to_string()))?;
         std::io::copy(&mut decoder, &mut target).map_err(|error| AppError::input(format!("gzip 解压失败：{error}")))?;
         logs.push("检测到 gzip，已解压".into());
     } else if magic.starts_with(b"7z\xbc\xaf\x27\x1c") {
         fs::create_dir_all(&extract_dir).map_err(|error| AppError::input(format!("创建输出目录失败：{error}")))?;
-        sevenz_rust::decompress_file(&source, &extract_dir).map_err(|error| AppError::input(format!("7z 解压失败：{error}")))?;
+        let count = unpack_7z(source, &extract_dir)?;
         logs.push("检测到 7z，已解压".into());
+        logs.push(format!("已按归档清单核对，{count} 个文件完整"));
     } else {
-        return Err(AppError::input(format!("不支持的 .ba_ 文件头：{:02x?}", &magic[..magic.len().min(6)])));
+        return Err(AppError::input(format!("不支持的 .ba_ 文件头：{:02x?}", magic)));
     }
     let mut baks = Vec::new();
     let mut files = Vec::new();
@@ -696,7 +828,9 @@ fn command_ba(args: &[String]) -> AppResult<Value> {
         }
         baks.push(target.to_string_lossy().to_string());
     }
+    // 重复处理同一文件时，上次改名得到的 .bak 和这次新解出再改名的会是同一路径。
     baks.sort();
+    baks.dedup();
     Ok(json!({
         "ok": true,
         "action": "ba",
@@ -1008,99 +1142,337 @@ fn split_large_xml(path: &Path, output_dir: &Path, logs: &mut Vec<String>, max_l
     (split_files, None)
 }
 
-fn command_xml(args: &[String]) -> AppResult<Value> {
-    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("xml 需要 --path"))?;
-    let source = require_file(&value, "XML 文件")?;
-    let folder = source.parent().map(Path::to_path_buf).ok_or_else(|| AppError::input("无法确定 XML 所在目录"))?;
-    let mut xml_files: Vec<PathBuf> = fs::read_dir(&folder)
-        .map_err(|error| AppError::input(format!("读取目录失败：{error}")))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().and_then(|value| value.to_str()).map(|value| value.eq_ignore_ascii_case("xml")).unwrap_or(false))
-        .collect();
-    xml_files.sort();
-    let mut logs = vec![
-        format!("文件：{}", source.file_name().and_then(|value| value.to_str()).unwrap_or("")),
-        format!("目录：{}", folder.display()),
-        format!("发现 {} 个 XML", xml_files.len()),
-    ];
-    let mut non_utf8 = Vec::new();
-    for path in &xml_files {
-        let (is_utf8, has_bom, declared) = check_xml_utf8(path);
-        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
-        logs.push(format!(
-            "{name}：{}{}{}",
-            if is_utf8 { "UTF-8" } else { "非 UTF-8" },
-            if has_bom { "（BOM）" } else { "" },
-            declared.map(|value| format!("，声明 {value}")).unwrap_or_default()
-        ));
-        if !is_utf8 {
-            non_utf8.push(path.clone());
-        }
-    }
-    let mut converted_folder: Option<PathBuf> = None;
-    let mut file_to_split = source.clone();
-    if !non_utf8.is_empty() {
-        let target_folder = folder.join(format!("UTF8转换_{}", Local::now().format("%Y%m%d_%H%M%S")));
-        fs::create_dir_all(&target_folder).map_err(|error| AppError::input(format!("创建转换目录失败：{error}")))?;
-        for path in &xml_files {
-            let target = target_folder.join(path.file_name().unwrap_or_default());
-            let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
-            match convert_xml_to_utf8(path, &target) {
-                Ok(encoding) => logs.push(format!("转换 {name}：成功（{encoding}）")),
-                Err(error) => logs.push(format!("转换 {name}：失败：{error}")),
+struct XmlRun {
+    results: Vec<AppResult<Value>>,
+    folders: Vec<Value>,
+}
+
+fn xml_many(paths: &[PathBuf]) -> XmlRun {
+    let multi = paths.len() > 1;
+    let mut slots: Vec<Option<AppResult<Value>>> = paths.iter().map(|_| None).collect();
+    let mut folders: Vec<Value> = Vec::new();
+    let mut folder_order: Vec<PathBuf> = Vec::new();
+    let mut groups: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        match path.parent() {
+            Some(parent) => {
+                let folder = parent.to_path_buf();
+                if !groups.contains_key(&folder) {
+                    folder_order.push(folder.clone());
+                }
+                groups.entry(folder).or_default().push(index);
+            }
+            None => {
+                slots[index] = Some(Err(AppError::input("无法确定 XML 所在目录")));
             }
         }
-        file_to_split = target_folder.join(source.file_name().unwrap_or_default());
-        converted_folder = Some(target_folder);
     }
-    let size = fs::metadata(&file_to_split).map(|value| value.len()).unwrap_or(0);
     let threshold_mb = env::var("DATAGETTOOL_XML_SPLIT_MB").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(100);
     let max_lines = env::var("DATAGETTOOL_XML_MAX_LINES").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(2_500_000);
     let min_lines = env::var("DATAGETTOOL_XML_MIN_LINES").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(1_000_000);
-    let mut split_folder: Option<PathBuf> = None;
-    let mut split_files = Vec::new();
-    let mut copied_files = Vec::new();
-    if size > threshold_mb * 1024 * 1024 {
-        let target_folder = converted_folder.clone().unwrap_or_else(|| folder.clone()).join(format!("拆分_{}", Local::now().format("%Y%m%d_%H%M%S")));
-        fs::create_dir_all(&target_folder).map_err(|error| AppError::input(format!("创建拆分目录失败：{error}")))?;
-        let (files, error) = split_large_xml(&file_to_split, &target_folder, &mut logs, max_lines, min_lines);
-        if let Some(error) = error {
-            logs.push(format!("拆分失败：{error}"));
+    for folder in &folder_order {
+        let indices = &groups[folder];
+        let mut xml_files: Vec<PathBuf> = match fs::read_dir(folder) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file() && path.extension().and_then(|value| value.to_str()).map(|value| value.eq_ignore_ascii_case("xml")).unwrap_or(false))
+                .collect(),
+            Err(error) => {
+                for index in indices {
+                    slots[*index] = Some(Err(AppError::input(format!("读取目录失败：{error}"))));
+                }
+                continue;
+            }
+        };
+        xml_files.sort();
+        let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let mut folder_logs = vec![
+            format!("目录：{}", folder.display()),
+            format!("发现 {} 个 XML", xml_files.len()),
+        ];
+        let mut non_utf8: Vec<PathBuf> = Vec::new();
+        for path in &xml_files {
+            let (is_utf8, has_bom, declared) = check_xml_utf8(path);
+            let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+            folder_logs.push(format!(
+                "{name}：{}{}{}",
+                if is_utf8 { "UTF-8" } else { "非 UTF-8" },
+                if has_bom { "（BOM）" } else { "" },
+                declared.map(|value| format!("，声明 {value}")).unwrap_or_default()
+            ));
+            if !is_utf8 {
+                non_utf8.push(path.clone());
+            }
         }
-        split_files = files;
-        if !split_files.is_empty() {
-            let companion = file_to_split.parent().map(|parent| parent.join("公共档案.xml"));
-            if let Some(companion) = companion {
-                if companion.is_file() && companion != file_to_split {
-                    let target = target_folder.join("公共档案.xml");
-                    match fs::copy(&companion, &target) {
-                        Ok(_) => {
-                            copied_files.push(target.to_string_lossy().to_string());
-                            logs.push("已复制 公共档案.xml 到拆分文件夹".into());
-                        }
-                        Err(error) => logs.push(format!("复制 公共档案.xml 到拆分文件夹失败：{error}")),
+        let mut converted_folder: Option<PathBuf> = None;
+        let mut conversion_lines: HashMap<String, String> = HashMap::new();
+        let mut converted_error: Option<String> = None;
+        if !non_utf8.is_empty() {
+            let target_folder = folder.join(format!("UTF8转换_{ts}"));
+            match fs::create_dir_all(&target_folder) {
+                Ok(_) => {
+                    for path in &xml_files {
+                        let target = target_folder.join(path.file_name().unwrap_or_default());
+                        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+                        let line = match convert_xml_to_utf8(path, &target) {
+                            Ok(encoding) => format!("转换 {name}：成功（{encoding}）"),
+                            Err(error) => format!("转换 {name}：失败：{error}"),
+                        };
+                        folder_logs.push(line.clone());
+                        conversion_lines.insert(name.to_string(), line);
                     }
-                } else {
-                    logs.push("同目录没有 公共档案.xml，拆分文件夹不附带".into());
+                    converted_folder = Some(target_folder);
+                }
+                Err(error) => {
+                    converted_error = Some(format!("创建转换目录失败：{error}"));
                 }
             }
         }
-        split_folder = Some(target_folder);
-    } else {
-        logs.push(format!("{:.1}MB，未超过 {threshold_mb}MB，无需拆分", size as f64 / 1024.0 / 1024.0));
+        let non_utf8_names: Vec<String> = non_utf8.iter().filter_map(|path| path.file_name().and_then(|value| value.to_str()).map(|value| value.to_string())).collect();
+        folders.push(json!({
+            "folder": folder.to_string_lossy(),
+            "xml_count": xml_files.len(),
+            "non_utf8": non_utf8_names.clone(),
+            "converted_folder": converted_folder.as_ref().map(|path| path.to_string_lossy().to_string()),
+            "logs": folder_logs
+        }));
+        for index in indices {
+            if let Some(message) = &converted_error {
+                slots[*index] = Some(Err(AppError::input(message.clone())));
+                continue;
+            }
+            let source = &paths[*index];
+            let file_name = source.file_name().and_then(|value| value.to_str()).unwrap_or("");
+            let file_to_split = match &converted_folder {
+                Some(target_folder) => target_folder.join(source.file_name().unwrap_or_default()),
+                None => source.clone(),
+            };
+            let mut file_logs = vec![format!("文件：{file_name}")];
+            if converted_folder.is_some() {
+                if let Some(line) = conversion_lines.get(file_name) {
+                    file_logs.push(line.clone());
+                }
+            }
+            let size = match fs::metadata(&file_to_split) {
+                Ok(metadata) => metadata.len(),
+                Err(error) => {
+                    if multi {
+                        slots[*index] = Some(Err(AppError::input(format!("读取文件失败：{error}"))));
+                        continue;
+                    }
+                    0
+                }
+            };
+            let mut split_folder: Option<PathBuf> = None;
+            let mut split_files = Vec::new();
+            let mut copied_files = Vec::new();
+            if size > threshold_mb * 1024 * 1024 {
+                let base_folder = converted_folder.clone().unwrap_or_else(|| folder.clone());
+                let split_root = base_folder.join(format!("拆分_{ts}"));
+                let target_folder = if multi {
+                    split_root.join(source.file_stem().and_then(|value| value.to_str()).unwrap_or("split"))
+                } else {
+                    split_root
+                };
+                if let Err(error) = fs::create_dir_all(&target_folder) {
+                    slots[*index] = Some(Err(AppError::input(format!("创建拆分目录失败：{error}"))));
+                    continue;
+                }
+                let (files, error) = split_large_xml(&file_to_split, &target_folder, &mut file_logs, max_lines, min_lines);
+                if let Some(error) = error {
+                    file_logs.push(format!("拆分失败：{error}"));
+                }
+                split_files = files;
+                if !split_files.is_empty() {
+                    let companion = file_to_split.parent().map(|parent| parent.join("公共档案.xml"));
+                    if let Some(companion) = companion {
+                        if companion.is_file() && companion != file_to_split {
+                            let target = target_folder.join("公共档案.xml");
+                            match fs::copy(&companion, &target) {
+                                Ok(_) => {
+                                    copied_files.push(target.to_string_lossy().to_string());
+                                    file_logs.push("已复制 公共档案.xml 到拆分文件夹".into());
+                                }
+                                Err(error) => file_logs.push(format!("复制 公共档案.xml 到拆分文件夹失败：{error}")),
+                            }
+                        } else {
+                            file_logs.push("同目录没有 公共档案.xml，拆分文件夹不附带".into());
+                        }
+                    }
+                }
+                split_folder = Some(target_folder);
+            } else {
+                file_logs.push(format!("{:.1}MB，未超过 {threshold_mb}MB，无需拆分", size as f64 / 1024.0 / 1024.0));
+            }
+            slots[*index] = Some(Ok(json!({
+                "ok": true,
+                "action": "xml",
+                "folder": folder.to_string_lossy(),
+                "converted_folder": converted_folder.as_ref().map(|path| path.to_string_lossy().to_string()),
+                "split_folder": split_folder.map(|path| path.to_string_lossy().to_string()),
+                "split_files": split_files,
+                "copied_files": copied_files,
+                "non_utf8": non_utf8_names,
+                "logs": file_logs
+            })));
+        }
     }
-    Ok(json!({
-        "ok": true,
-        "action": "xml",
-        "folder": folder.to_string_lossy(),
-        "converted_folder": converted_folder.map(|path| path.to_string_lossy().to_string()),
-        "split_folder": split_folder.map(|path| path.to_string_lossy().to_string()),
-        "split_files": split_files,
-        "copied_files": copied_files,
-        "non_utf8": non_utf8.iter().filter_map(|path| path.file_name().and_then(|value| value.to_str())).collect::<Vec<_>>(),
+    XmlRun {
+        results: slots.into_iter().map(|slot| slot.unwrap_or_else(|| Err(AppError::internal("XML 未处理")))).collect(),
+        folders,
+    }
+}
+
+fn command_xml(args: &[String]) -> AppResult<Value> {
+    let value = arg_value(args, "--path").ok_or_else(|| AppError::input("xml 需要 --path"))?;
+    let source = require_file(&value, "XML 文件")?;
+    let run = xml_many(&[source]);
+    let folder_logs: Vec<Value> = run.folders.first().and_then(|folder| folder.get("logs")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut results = run.results;
+    let mut result = results.pop().unwrap_or_else(|| Err(AppError::input("XML 未处理")))?;
+    if let Some(object) = result.as_object_mut() {
+        let file_logs = object.get("logs").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut merged: Vec<Value> = Vec::new();
+        let mut rest_start = 0usize;
+        if let Some(first) = file_logs.first() {
+            merged.push(first.clone());
+            rest_start = 1;
+        }
+        if file_logs.len() > 1 {
+            if let Some(line) = file_logs[1].as_str() {
+                if line.starts_with("转换 ") {
+                    rest_start = 2;
+                }
+            }
+        }
+        merged.extend(folder_logs);
+        merged.extend(file_logs.iter().skip(rest_start).cloned());
+        object.insert("logs".into(), Value::Array(merged));
+    }
+    Ok(result)
+}
+
+fn batch_type_of(path: &str) -> Option<&'static str> {
+    let name = Path::new(path).file_name().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    if name.ends_with(".xml") {
+        Some("xml")
+    } else if name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        Some("tar")
+    } else if name.ends_with(".ba_") {
+        Some("ba")
+    } else {
+        None
+    }
+}
+
+fn archive_stem(path: &Path) -> String {
+    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("archive");
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.gz", ".tgz", ".tar", ".ba_"] {
+        if lower.ends_with(suffix) {
+            let stem = &name[..name.len() - suffix.len()];
+            return if stem.is_empty() { "archive".to_string() } else { stem.to_string() };
+        }
+    }
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("archive").to_string();
+    if stem.is_empty() { "archive".to_string() } else { stem }
+}
+
+fn batch_entry_error(source: &Path, error: AppError, logs: &mut Vec<String>) -> Value {
+    logs.push(format!("失败：{}：{}", source.to_string_lossy(), error.message));
+    json!({"path": source.to_string_lossy(), "ok": false, "error": {"code": error.code, "message": error.message}})
+}
+
+fn command_batch(args: &[String]) -> AppResult<Value> {
+    let raw_paths = arg_values(args, "--path");
+    if raw_paths.is_empty() {
+        return Err(AppError::input("batch 需要至少一个 --path"));
+    }
+    let kind = match arg_value(args, "--type") {
+        Some(value) => match value.as_str() {
+            "xml" | "tar" | "ba" => value,
+            _ => return Err(AppError::input("batch 的 --type 只支持 xml / tar / ba")),
+        },
+        None => batch_type_of(&raw_paths[0]).ok_or_else(|| AppError::input(format!("无法从第一个文件推断批量类型：{}", raw_paths[0])))?.to_string(),
+    };
+    let mut offending = Vec::new();
+    for raw in &raw_paths {
+        if batch_type_of(raw) != Some(kind.as_str()) {
+            offending.push(Path::new(raw).file_name().and_then(|value| value.to_str()).unwrap_or(raw.as_str()).to_string());
+        }
+    }
+    if !offending.is_empty() {
+        return Err(AppError::input(format!("批量类型为 {kind}，但以下文件不是该类型：{}", offending.join("、"))));
+    }
+    let mut sources: Vec<PathBuf> = Vec::new();
+    for raw in &raw_paths {
+        let path = require_file(raw, "文件")?;
+        if !sources.contains(&path) {
+            sources.push(path);
+        }
+    }
+    let out_raw = arg_value(args, "--out").unwrap_or_default();
+    let out_dir = if out_raw.is_empty() { None } else { Some(resolve_out(&out_raw)?) };
+    let type_name = kind.as_str();
+    let mut logs = vec![format!("批量类型：{type_name}，共 {} 个文件", sources.len())];
+    let mut results: Vec<Value> = Vec::new();
+    let mut folders: Option<Vec<Value>> = None;
+    match type_name {
+        "xml" => {
+            let run = xml_many(&sources);
+            folders = Some(run.folders);
+            for (source, outcome) in sources.iter().zip(run.results.into_iter()) {
+                match outcome {
+                    Ok(value) => results.push(json!({"path": source.to_string_lossy(), "ok": true, "result": value})),
+                    Err(error) => results.push(batch_entry_error(source, error, &mut logs)),
+                }
+            }
+        }
+        "tar" | "ba" => {
+            let mut used: HashSet<String> = HashSet::new();
+            for source in &sources {
+                let base_dir = match &out_dir {
+                    Some(out) => {
+                        let stem = archive_stem(source);
+                        let mut candidate = stem.clone();
+                        let mut suffix = 1usize;
+                        while !used.insert(candidate.to_ascii_lowercase()) {
+                            suffix += 1;
+                            candidate = format!("{stem}_{suffix}");
+                        }
+                        out.join(candidate)
+                    }
+                    None => source.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")),
+                };
+                let outcome = if type_name == "tar" { tar_one(source, &base_dir) } else { ba_one(source, &base_dir) };
+                match outcome {
+                    Ok(value) => results.push(json!({"path": source.to_string_lossy(), "ok": true, "result": value})),
+                    Err(error) => results.push(batch_entry_error(source, error, &mut logs)),
+                }
+            }
+        }
+        _ => return Err(AppError::input("batch 的 --type 只支持 xml / tar / ba")),
+    }
+    let total = results.len();
+    let succeeded = results.iter().filter(|item| item.get("ok").and_then(Value::as_bool) == Some(true)).count();
+    let failed = total - succeeded;
+    logs.push(format!("完成：成功 {succeeded}，失败 {failed}"));
+    let mut value = json!({
+        "ok": failed == 0,
+        "action": "batch",
+        "type": type_name,
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "out": out_dir.as_ref().map(|path| path.to_string_lossy().to_string()),
+        "results": results,
         "logs": logs
-    }))
+    });
+    if let Some(list) = folders {
+        value["folders"] = Value::Array(list);
+    }
+    Ok(value)
 }
 
 fn odbc_drivers() -> Vec<String> {
@@ -1844,9 +2216,116 @@ fn sql_restore_statement(disk: &str, database: &str, position: i64, moves: &[(St
     format!("RESTORE DATABASE [{}]\nFROM {disk}\nWITH\n     {};", database.replace(']', "]]"), options.join(",\n     "))
 }
 
+/// 备份头某一行对应的备份集序号（`RESTORE … FILE = n`）；实例没有返回 Position 时按行号推算。
+fn header_position(row: &Value, index: usize) -> i64 {
+    row_text(row, "Position").and_then(|value| value.parse::<i64>().ok()).unwrap_or((index + 1) as i64)
+}
+
+/// 解析 `--positions`（逗号分隔的备份集序号，从 1 开始，重复的只保留一个）。
+/// 返回 `None` 表示未指定，即处理文件内全部备份集；空值、非数字、0 或负数都是输入错误。
+fn parse_positions(raw: Option<&str>) -> Result<Option<Vec<i64>>, AppError> {
+    let Some(raw) = raw else { return Ok(None); };
+    let invalid = || AppError::input(format!("--positions 格式不正确：「{raw}」（应为逗号分隔的正整数备份集序号，如 1,3）"));
+    let mut positions = Vec::new();
+    for part in raw.split(',') {
+        let position = part.trim().parse::<i64>().map_err(|_| invalid())?;
+        if position < 1 {
+            return Err(invalid());
+        }
+        if !positions.contains(&position) {
+            positions.push(position);
+        }
+    }
+    if positions.is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(positions))
+}
+
+/// 从备份头行里挑出 `--positions` 选定的备份集（保持指定顺序）；未指定时原样返回，序号在文件里不存在则报输入错误。
+fn select_header_rows(header_rows: &[Value], positions: &Option<Vec<i64>>) -> Result<Vec<Value>, AppError> {
+    let Some(positions) = positions else { return Ok(header_rows.to_vec()); };
+    let total = header_rows.len();
+    let mut chosen = Vec::new();
+    for position in positions {
+        let Some(row) = header_rows.iter().enumerate().find(|(index, row)| header_position(row, *index) == *position).map(|(_, row)| row.clone()) else {
+            return Err(AppError::input(format!("--positions 指定了备份文件里不存在的备份集序号 {position}：文件内共 {total} 个备份集（序号 1–{total}）。")));
+        };
+        chosen.push(row);
+    }
+    Ok(chosen)
+}
+
+/// 实例的默认数据目录、日志目录（SQL Server 服务端路径），取不到的位置是空串。
+/// `SERVERPROPERTY('InstanceDefaultDataPath' / 'InstanceDefaultLogPath')` 在 SQL Server 2008 R2 及更早的实例上返回 NULL
+///（不支持的属性名返回 NULL，2012 起才有）；这时回退到 master 数据库文件所在的目录——实例没有单独配置默认目录时，
+/// 新建数据库的文件就落在这里。
+fn instance_default_dirs(connection: &odbc_api::Connection<'_>, timeout: u32) -> Result<(String, String), AppError> {
+    let rows = odbc_query(
+        connection,
+        "SELECT CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultDataPath')) AS DataPath, CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultLogPath')) AS LogPath",
+        timeout,
+    )
+    .map_err(|error| AppError { code: "SQL_ERROR", message: format!("读取实例默认目录失败：{error}"), exit_code: 6 })?;
+    let from_properties = dirs_from_properties(rows.first());
+    if !from_properties.0.trim().is_empty() && !from_properties.1.trim().is_empty() {
+        return Ok(from_properties);
+    }
+    let rows = odbc_query(
+        connection,
+        "SELECT CONVERT(varchar(10), type) AS FileType, physical_name AS PhysicalName FROM master.sys.database_files ORDER BY file_id",
+        timeout,
+    )
+    .map_err(|error| AppError { code: "SQL_ERROR", message: format!("读取 master 数据库文件位置失败：{error}"), exit_code: 6 })?;
+    Ok(merge_default_dirs(from_properties, dirs_from_master_files(&rows)))
+}
+
+/// `SERVERPROPERTY` 那一行给出的默认数据目录、日志目录；没有这一行或值为 NULL 时对应位置是空串。
+fn dirs_from_properties(row: Option<&Value>) -> (String, String) {
+    (
+        row.and_then(|row| row_text(row, "DataPath")).unwrap_or_default(),
+        row.and_then(|row| row_text(row, "LogPath")).unwrap_or_default(),
+    )
+}
+
+/// `master.sys.database_files` 的行（`FileType`：0 = 数据文件，1 = 日志文件）→ master 数据文件、日志文件所在的目录。
+fn dirs_from_master_files(rows: &[Value]) -> (String, String) {
+    let directory_of = |file_type: &str| {
+        rows.iter()
+            .find(|row| row_text(row, "FileType").as_deref().map(|value| value.trim()) == Some(file_type))
+            .and_then(|row| row_text(row, "PhysicalName"))
+            .map(|path| parent_directory(&path))
+            .unwrap_or_default()
+    };
+    (directory_of("0"), directory_of("1"))
+}
+
+/// 默认数据目录、日志目录里缺的那一个，用 master 所在目录补上。
+fn merge_default_dirs(from_properties: (String, String), from_master: (String, String)) -> (String, String) {
+    (
+        if from_properties.0.trim().is_empty() { from_master.0 } else { from_properties.0 },
+        if from_properties.1.trim().is_empty() { from_master.1 } else { from_properties.1 },
+    )
+}
+
+/// 文件所在目录：去掉文件名；盘符根下保留 `C:\`，路径里没有目录分隔符时返回空串。
+fn parent_directory(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['\\', '/']);
+    let Some(index) = trimmed.rfind(['\\', '/']) else { return String::new(); };
+    if index == 0 {
+        return trimmed[..1].to_string();
+    }
+    if index == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        return format!("{}\\", &trimmed[..2]);
+    }
+    trimmed[..index].to_string()
+}
+
 fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
     let path = require_file(&value, "BAK 文件")?;
+    // 只还原选定的备份集（如多年度备份里勾选的几个年度）；先校验格式，非法值在探测实例和连接之前就报出。
+    let positions = parse_positions(arg_value(args, "--positions").as_deref())?;
     let signature = read_signature(&path);
     let format = signature.get("format").and_then(Value::as_str).unwrap_or(FORMAT_UNKNOWN).to_string();
     let (version, code) = sql_version(&path);
@@ -1868,6 +2347,8 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     if header_rows.is_empty() {
         return Err(AppError { code: "NO_BACKUPSET", message: "备份文件中没有可识别的备份集。".into(), exit_code: 6 });
     }
+    let backup_count_in_file = header_rows.len();
+    let header_rows = select_header_rows(&header_rows, &positions)?;
     let multiple = header_rows.len() > 1;
     let explicit_db = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty());
     if multiple && explicit_db.is_some() {
@@ -1876,10 +2357,11 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let mut data_dir = arg_value(args, "--data-dir").unwrap_or_default();
     let mut log_dir = arg_value(args, "--log-dir").unwrap_or_default();
     if data_dir.is_empty() {
-        let defaults = odbc_query(&connection, "SELECT CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultDataPath')) AS DataPath, CONVERT(varchar(260), SERVERPROPERTY('InstanceDefaultLogPath')) AS LogPath", timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("读取实例默认目录失败：{error}"), exit_code: 6 })?;
-        if let Some(row) = defaults.first() {
-            data_dir = row_text(row, "DataPath").unwrap_or_default();
-            log_dir = row_text(row, "LogPath").unwrap_or_default();
+        // 没给 --data-dir：取实例默认目录（旧实例没有 InstanceDefaultDataPath 时回退到 master 所在目录）
+        let defaults = instance_default_dirs(&connection, timeout)?;
+        data_dir = defaults.0;
+        if log_dir.is_empty() {
+            log_dir = defaults.1;
         }
     }
     if data_dir.trim().is_empty() {
@@ -1891,7 +2373,7 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let mut sets: Vec<Value> = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
     for (index, header) in header_rows.iter().enumerate() {
-        let position = row_text(header, "Position").and_then(|value| value.parse::<i64>().ok()).unwrap_or((index + 1) as i64);
+        let position = header_position(header, index);
         let source_db = row_text(header, "DatabaseName").unwrap_or_else(|| format!("RestoredDB_{position}"));
         let backup_type_text = row_text(header, "BackupTypeDescription").unwrap_or_else(|| row_text(header, "BackupType").unwrap_or_default());
         let backup_type = row_text(header, "BackupType").unwrap_or_default();
@@ -1972,6 +2454,8 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
         "backup_type": first["backup_type"],
         "backup_start": first["backup_start"],
         "backup_count": sets.len(),
+        "backup_count_in_file": backup_count_in_file,
+        "positions": positions,
         "databases": sets,
         "version": version,
         "version_code": code,
@@ -2181,5 +2665,119 @@ mod tests {
         let statement = sql_restore_statement("DISK = N'C:\\backup\\UFDATA.bak'", "UFDATA_003_2017", 3, &moves, true);
         assert!(statement.contains("FILE = 3,"));
         assert!(statement.contains("REPLACE,"));
+    }
+
+    #[test]
+    fn parse_positions_accepts_list_and_rejects_bad_values() {
+        assert_eq!(parse_positions(None).unwrap(), None);
+        assert_eq!(parse_positions(Some("3,1")).unwrap(), Some(vec![3, 1]));
+        assert_eq!(parse_positions(Some(" 2 ,2")).unwrap(), Some(vec![2]));
+        for bad in ["", "0", "a", "-1", "1,,2", "1,"] {
+            let error = parse_positions(Some(bad)).unwrap_err();
+            assert_eq!(error.code, "INVALID_INPUT", "{bad:?}");
+            assert!(error.message.contains("--positions"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn select_header_rows_keeps_requested_order_and_reports_unknown_position() {
+        let rows = vec![
+            json!({"Position": "1", "DatabaseName": "UFDATA_003_2015"}),
+            json!({"Position": "2", "DatabaseName": "UFDATA_003_2016"}),
+            json!({"Position": "3", "DatabaseName": "UFDATA_003_2017"}),
+        ];
+        assert_eq!(select_header_rows(&rows, &None).unwrap().len(), 3);
+        let chosen = select_header_rows(&rows, &Some(vec![3, 1])).unwrap();
+        let names: Vec<&str> = chosen.iter().map(|row| row["DatabaseName"].as_str().unwrap()).collect();
+        assert_eq!(names, ["UFDATA_003_2017", "UFDATA_003_2015"]);
+        let error = select_header_rows(&rows, &Some(vec![4])).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert!(error.message.contains("序号 4") && error.message.contains("共 3 个"), "{}", error.message);
+    }
+
+    #[test]
+    fn parent_directory_keeps_drive_root_and_drops_file_name() {
+        assert_eq!(parent_directory(r"C:\SQL\Data\master.mdf"), r"C:\SQL\Data");
+        assert_eq!(parent_directory(r"C:\master.mdf"), r"C:\");
+        assert_eq!(parent_directory(r"\\nas\sql\backups\master.mdf"), r"\\nas\sql\backups");
+        assert_eq!(parent_directory("/var/opt/mssql/data/master.mdf"), "/var/opt/mssql/data");
+        assert_eq!(parent_directory("/master.mdf"), "/");
+        assert_eq!(parent_directory("master.mdf"), "");
+    }
+
+    #[test]
+    fn default_dirs_fall_back_to_master_files_on_old_instances() {
+        // SQL Server 2008 R2：SERVERPROPERTY 不支持 InstanceDefaultDataPath，返回 NULL
+        let old_instance = json!({"DataPath": null, "LogPath": null});
+        let master_rows = vec![
+            json!({"FileType": "0", "PhysicalName": r"C:\Program Files\Microsoft SQL Server\MSSQL10_50.MSSQLSERVER08\MSSQL\DATA\master.mdf"}),
+            json!({"FileType": "1", "PhysicalName": r"C:\Program Files\Microsoft SQL Server\MSSQL10_50.MSSQLSERVER08\MSSQL\DATA\mastlog.ldf"}),
+            json!({"FileType": "2", "PhysicalName": r"C:\Program Files\Microsoft SQL Server\MSSQL10_50.MSSQLSERVER08\MSSQL\DATA\filestream"}),
+        ];
+        let dirs = merge_default_dirs(dirs_from_properties(Some(&old_instance)), dirs_from_master_files(&master_rows));
+        assert_eq!(dirs.0, r"C:\Program Files\Microsoft SQL Server\MSSQL10_50.MSSQLSERVER08\MSSQL\DATA");
+        assert_eq!(dirs.1, r"C:\Program Files\Microsoft SQL Server\MSSQL10_50.MSSQLSERVER08\MSSQL\DATA");
+        // 实例什么都没给（没有返回行）时保持空串，由调用方报「无法确定实例默认数据目录」
+        assert_eq!(dirs_from_properties(None), (String::new(), String::new()));
+        assert_eq!(dirs_from_master_files(&[]), (String::new(), String::new()));
+        assert_eq!(merge_default_dirs(dirs_from_properties(None), dirs_from_master_files(&[])), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn default_dirs_prefer_instance_properties_and_fill_only_what_is_missing() {
+        let master_rows = vec![
+            json!({"FileType": "0", "PhysicalName": r"C:\SQLDATA\master.mdf"}),
+            json!({"FileType": "1", "PhysicalName": r"C:\SQLLOGS\mastlog.ldf"}),
+        ];
+        let both = json!({"DataPath": r"D:\SQL\Data\", "LogPath": r"D:\SQL/Logs/"});
+        assert_eq!(merge_default_dirs(dirs_from_properties(Some(&both)), dirs_from_master_files(&master_rows)), (String::from("D:\\SQL\\Data\\"), String::from("D:\\SQL/Logs/")));
+        // 只缺日志目录时只补日志目录
+        let half = json!({"DataPath": r"E:\Data", "LogPath": null});
+        assert_eq!(merge_default_dirs(dirs_from_properties(Some(&half)), dirs_from_master_files(&master_rows)), (r"E:\Data".to_string(), r"C:\SQLLOGS".to_string()));
+    }
+
+    fn sevenz_entry(name: &str, size: u64, is_directory: bool) -> SevenZEntry {
+        SevenZEntry { name: name.to_string(), size, has_stream: size > 0, is_directory }
+    }
+
+    #[test]
+    fn verify_sevenz_accepts_complete_output() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("账套备份").join("2015")).unwrap();
+        fs::write(dir.path().join("账套备份").join("2015").join("UFDATA_003_2015.bak"), vec![0u8; 60000]).unwrap();
+        fs::write(dir.path().join("账套备份").join("空文件.txt"), b"").unwrap();
+        let expected = [
+            sevenz_entry("账套备份", 0, true),
+            sevenz_entry("账套备份/2015", 0, true),
+            sevenz_entry("账套备份/2015/UFDATA_003_2015.bak", 60000, false),
+            sevenz_entry("账套备份/空文件.txt", 0, false),
+        ];
+        assert_eq!(verify_sevenz(&expected, dir.path()).unwrap(), 2);
+    }
+
+    #[test]
+    fn verify_sevenz_reports_missing_and_truncated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("UFDATA_003_2015.bak"), vec![0u8; 60000]).unwrap();
+        fs::write(dir.path().join("UFDATA_003_2016.bak"), vec![0u8; 59999]).unwrap();
+        let expected = [
+            sevenz_entry("UFDATA_003_2015.bak", 60000, false),
+            sevenz_entry("UFDATA_003_2016.bak", 60000, false),
+            sevenz_entry("说明.txt", 87, false),
+        ];
+        let error = verify_sevenz(&expected, dir.path()).unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert!(error.message.contains("UFDATA_003_2016.bak"), "{}", error.message);
+        assert!(error.message.contains("说明.txt"), "{}", error.message);
+        assert!(!error.message.contains("2015"), "{}", error.message);
+    }
+
+    #[test]
+    fn names_archive_root_matches_dots_and_separators_only() {
+        assert!(names_archive_root("."));
+        assert!(names_archive_root("./"));
+        assert!(names_archive_root(".\\."));
+        assert!(!names_archive_root("账套备份"));
+        assert!(!names_archive_root("./账套备份"));
     }
 }

@@ -43,7 +43,7 @@ DataGetTool $version 便携版
 运行：解压后双击 DataGetTool.exe。
 要求：系统需安装 WebView2 运行时。
 数据库功能依赖：SQL Server ODBC Driver 17/18（读取备份头）、sqlcmd.exe（SQL Server 还原）、psql.exe / pg_restore.exe（PostgreSQL 还原）。
-设置与还原记录保存在解压后的 rust 文件夹（DataGetTool-settings.json、DataGetTool-restored.json），密码不保存；删除整个解压文件夹即可清理残留。
+设置与还原记录保存在解压后的 rust 文件夹（DataGetTool-settings.json、DataGetTool-restored.json），密码默认不保存，勾选「记住密码」后用当前 Windows 账号加密保存；删除整个解压文件夹即可清理残留。
 "@
 Set-Content -Path (Join-Path $stage '使用说明.txt') -Value $readme -Encoding UTF8
 if (Test-Path $zip) { Remove-Item -Force $zip }

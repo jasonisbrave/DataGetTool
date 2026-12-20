@@ -1,8 +1,15 @@
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
-const state = { path: "", action: "", out: "", running: false, restored: [], selected: new Set(), checks: new Map() };
+const state = { paths: [], path: "", action: "", out: "", running: false, restored: [], selected: new Set(), checks: new Map() };
 
-const SETTING_IDS = ["server", "auth", "user", "pg-host", "pg-port", "pg-user", "pg-bin"];
+const SETTING_IDS = ["server", "auth", "user", "password", "remember-password", "pg-host", "pg-port", "pg-user", "pg-password", "remember-pg-password", "pg-bin"];
+const ACTION_LABELS = { inspect: "BAK 诊断", tar: "TAR 解包", ba: "BA_ 解压", xml: "XML 检查/拆分", dump: "PostgreSQL 归档还原" };
+const TYPE_CODES = { inspect: "BAK", tar: "TAR", ba: "BA_", xml: "XML", dump: "DUMP" };
+const TYPE_NAMES = { inspect: "BAK 备份", tar: "TAR 压缩包", ba: "BA_ 压缩包", xml: "XML 文件", dump: "PostgreSQL 归档" };
+
+function fileName(path) {
+  return String(path || "").split(/[\\/]/).pop();
+}
 
 function errorText(error) {
   if (error && typeof error === "object") return error.message || String(error);
@@ -44,31 +51,141 @@ function detect(path) {
   return "";
 }
 
+function buildBatch(paths) {
+  const seen = new Set();
+  const unique = [];
+  (Array.isArray(paths) ? paths : []).forEach((item) => {
+    if (typeof item !== "string") return;
+    if (!item.trim()) return;
+    const key = item.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    unique.push(item);
+  });
+  const unsupported = [];
+  const groups = new Map();
+  unique.forEach((path) => {
+    const action = detect(path);
+    if (!action) {
+      unsupported.push({ path });
+      return;
+    }
+    if (!groups.has(action)) groups.set(action, []);
+    groups.get(action).push(path);
+  });
+  let action = "";
+  let files = [];
+  groups.forEach((list, key) => {
+    if (list.length > files.length) {
+      action = key;
+      files = list;
+    }
+  });
+  const ignored = [];
+  unique.forEach((path) => {
+    const itemAction = detect(path);
+    if (itemAction && itemAction !== action) ignored.push({ path, action: itemAction });
+  });
+  return { action, files, ignored, unsupported };
+}
+
+function ignoredNotice(result) {
+  if (!result.ignored.length) return "";
+  const counts = new Map();
+  result.ignored.forEach((item) => counts.set(item.action, (counts.get(item.action) || 0) + 1));
+  const detail = [...counts.entries()].map(([action, count]) => `${TYPE_CODES[action] || action} ×${count}`).join("、");
+  const name = TYPE_NAMES[result.action] || result.action;
+  return `一次只处理同一类文件：已加入 ${result.files.length} 个 ${name}，忽略 ${result.ignored.length} 个其他类型文件（${detail}）。`;
+}
+
 function render() {
-  const labels = { inspect: "BAK 诊断", tar: "TAR 解包", ba: "BA_ 解压", xml: "XML 检查/拆分", dump: "PostgreSQL 归档还原" };
-  $("input").value = state.path;
+  const count = state.paths.length;
+  $("input").value = count === 0 ? "" : (count === 1 ? state.paths[0] : `共 ${count} 个文件（批量）`);
   $("output").value = state.out;
-  $("action").textContent = state.action ? `操作：${labels[state.action] || state.action}` : "未选择文件";
-  $("output").disabled = !(state.action === "tar" || state.action === "ba");
-  $("pick-output").disabled = !(state.action === "tar" || state.action === "ba");
+  const label = state.action ? (ACTION_LABELS[state.action] || state.action) : "";
+  $("action").textContent = state.action
+    ? `操作：${label}${count >= 2 ? `（批量 ${count} 个文件）` : ""}`
+    : "未选择文件";
+  const tarBa = state.action === "tar" || state.action === "ba";
+  $("output").disabled = !tarBa;
+  $("pick-output").disabled = !tarBa;
+  $("pick-input").disabled = state.running;
+  $("pick-folder").disabled = state.running;
+  $("clear-input").disabled = state.running || count === 0;
   $("run").disabled = state.running || !state.path || !state.action;
+  renderFileList();
   updateRecordToolbar();
 }
 
-function setInputFile(path) {
-  state.path = path;
-  state.action = detect(path);
+function renderFileList() {
+  const list = $("file-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const show = state.paths.length >= 2;
+  list.hidden = !show;
+  if (!show) return;
+  state.paths.forEach((path) => {
+    const item = document.createElement("li");
+    item.className = "file-item";
+    const name = document.createElement("span");
+    name.className = "file-name";
+    name.title = path;
+    name.textContent = fileName(path);
+    const remove = document.createElement("button");
+    remove.className = "file-remove";
+    remove.textContent = "移除";
+    remove.disabled = state.running;
+    remove.addEventListener("click", () => {
+      if (state.running) return;
+      setInputFiles(state.paths.filter((entry) => entry !== path));
+    });
+    item.append(name, remove);
+    list.appendChild(item);
+  });
+}
+
+function setInputFiles(paths) {
+  const result = buildBatch(paths);
+  state.paths = result.files.slice();
+  state.path = state.paths[0] || "";
+  state.action = result.action;
   state.out = "";
   $("result").textContent = "等待执行…";
   $("extra").innerHTML = "";
   $("status").textContent = "就绪";
   render();
+  return result;
 }
 
-async function pickFile() {
-  const path = await invoke("pick_file");
-  if (!path) return;
-  setInputFile(path);
+function setInputFile(path) {
+  return setInputFiles(path ? [path] : []);
+}
+
+function queuePickedFiles(paths) {
+  const result = setInputFiles(paths);
+  const notice = ignoredNotice(result);
+  if (notice) alert(notice);
+  if (state.paths.length >= 2) {
+    $("result").textContent = `已加入 ${state.paths.length} 个文件，点击「执行」开始批量处理。`;
+    $("status").textContent = "待执行";
+  }
+  return result;
+}
+
+async function pickFiles() {
+  const paths = await invoke("pick_files");
+  if (!paths || !paths.length) return;
+  queuePickedFiles(paths);
+}
+
+async function pickFolderFiles() {
+  const paths = await invoke("pick_folder_files");
+  if (!paths) return;
+  if (!paths.length) {
+    alert("所选文件夹里没有受支持的文件（不包含子文件夹）。");
+    return;
+  }
+  queuePickedFiles(paths);
 }
 
 async function pickOutput() {
@@ -101,14 +218,116 @@ function showLogs(result) {
   $("extra").innerHTML = "";
 }
 
-function showPlan(plan) {
-  const sets = plan.databases && plan.databases.length ? plan.databases : [{
+function planSets(plan) {
+  return plan.databases && plan.databases.length ? plan.databases : [{
     database: plan.database,
     position: null,
     exists: plan.exists,
     files: plan.files || [],
     statement: plan.statement,
   }];
+}
+
+// ── 备份集选择弹窗（一个备份文件里有多个备份集，通常是多年度账套） ──────
+let setPickerBound = false;
+let setPickerBoxes = [];
+let setPickerLayout = []; // 每个组的复选框个数，与 pickBackupSets 的 groups 依次对应
+let setPickerResolve = null;
+
+function closeSetPicker(result) {
+  $("set-picker").classList.add("hidden");
+  setPickerBoxes = [];
+  setPickerLayout = [];
+  const resolve = setPickerResolve;
+  setPickerResolve = null;
+  if (resolve) resolve(result);
+}
+
+function bindSetPicker() {
+  if (setPickerBound) return;
+  setPickerBound = true;
+  $("set-picker-all").addEventListener("click", () => setPickerBoxes.forEach((box) => { box.checked = true; }));
+  $("set-picker-none").addEventListener("click", () => setPickerBoxes.forEach((box) => { box.checked = false; }));
+  $("set-picker-cancel").addEventListener("click", () => closeSetPicker(null));
+  $("set-picker-ok").addEventListener("click", () => {
+    if (!setPickerBoxes.some((box) => box.checked)) {
+      alert("请至少勾选一个备份集，或选择「取消」不再还原。");
+      return;
+    }
+    const picked = [];
+    let cursor = 0;
+    setPickerLayout.forEach((count) => {
+      picked.push(setPickerBoxes.slice(cursor, cursor + count).filter((box) => box.checked).map((box) => Number(box.value)));
+      cursor += count;
+    });
+    closeSetPicker(picked);
+  });
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && setPickerResolve) closeSetPicker(null);
+    });
+  }
+}
+
+/** 弹出复选框让用户选择要还原的备份集，默认全选。groups：[{ title, sets: [{ position, database, … }] }]。
+ *  返回与 groups 依次对应的 Position 数组；取消返回 null。 */
+function pickBackupSets(groups) {
+  bindSetPicker();
+  const list = $("set-picker-list");
+  list.innerHTML = "";
+  setPickerBoxes = [];
+  setPickerLayout = [];
+  $("set-picker-hint").textContent = "备份文件里有多个备份集（通常是多年度账套）：勾选的备份集会各自还原为一个数据库，未勾选的不处理。";
+  groups.forEach((group) => {
+    if (group.title) {
+      const heading = document.createElement("div");
+      heading.className = "picker-group";
+      heading.textContent = group.title;
+      list.appendChild(heading);
+    }
+    group.sets.forEach((set) => {
+      const name = set.database || set.source_database || "未命名数据库";
+      const row = document.createElement("label");
+      row.className = "record-item";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = String(set.position);
+      box.checked = true;
+      const body = document.createElement("div");
+      body.className = "record-main";
+      const title = document.createElement("div");
+      title.textContent = `${name}（备份集 ${set.position}）`;
+      const sub = document.createElement("div");
+      sub.className = "record-sub";
+      sub.textContent = [set.backup_type, set.backup_start ? `备份时间 ${set.backup_start}` : "", set.exists ? "目标库已存在，将覆盖" : ""].filter(Boolean).join(" · ");
+      body.append(title, sub);
+      row.append(box, body);
+      list.appendChild(row);
+      setPickerBoxes.push(box);
+    });
+    setPickerLayout.push(group.sets.length);
+  });
+  $("status").textContent = "请选择要还原的备份集";
+  $("set-picker").classList.remove("hidden");
+  return new Promise((resolve) => { setPickerResolve = resolve; });
+}
+
+/** 让用户勾选同一文件里要还原的备份集。返回 null = 全部还原；数组 = 只还原这些 Position；undefined = 用户取消。 */
+async function chooseBackupSets(entries) {
+  if (!entries || entries.length < 2) return null;
+  const chosen = await pickBackupSets([{ sets: entries }]);
+  if (!chosen) return undefined;
+  return chosen[0].length === entries.length ? null : chosen[0];
+}
+
+function describeSelection(selection, entries) {
+  if (!Array.isArray(selection)) return `已勾选全部 ${entries.length} 个备份集`;
+  const names = entries.filter((set) => selection.includes(set.position)).map((set) => set.database || set.source_database || `备份集 ${set.position}`);
+  return `已勾选 ${names.length}/${entries.length} 个备份集：${names.join("、")}`;
+}
+
+function showPlan(plan) {
+  const sets = planSets(plan);
   const lines = [`备份集：${sets.length} 个`];
   if (plan.server) lines.push(`实例：${plan.server}`);
   if (plan.host) lines.push(`服务端：${plan.host}:${plan.port ?? ""}`);
@@ -191,7 +410,8 @@ async function executeFlow() {
   $("status").textContent = "处理中";
   render();
   try {
-    if (state.action === "inspect") await flowBak(state.path);
+    if (state.paths.length >= 2) await executeBatch();
+    else if (state.action === "inspect") await flowBak(state.path);
     else if (state.action === "ba") await flowBa();
     else if (state.action === "tar") await flowTar();
     else if (state.action === "xml") await flowXml();
@@ -207,7 +427,107 @@ async function executeFlow() {
     state.running = false;
     render();
   }
-  if ($("status").textContent !== "失败") $("status").textContent = "完成";
+  const status = $("status").textContent;
+  if (status !== "失败" && status !== "部分失败" && status !== "已取消") $("status").textContent = "完成";
+}
+
+async function executeBatch() {
+  const paths = state.paths.slice();
+  if (state.action === "inspect") return flowBakBatch(paths);
+  if (state.action === "dump") return flowDumpBatch(paths);
+  return batchFiles(state.action, paths);
+}
+
+async function batchFiles(type, paths) {
+  const label = ACTION_LABELS[type] || type;
+  const out = (type === "tar" || type === "ba") ? (state.out || null) : null;
+  const raw = await invoke("run_batch", { batchType: type, paths, out });
+  const value = JSON.parse(raw);
+  if (value.ok === false && value.error && !value.results) {
+    throw new Error(value.error.message);
+  }
+  const results = value.results || [];
+  const total = value.total ?? paths.length;
+  const succeeded = value.succeeded ?? results.filter((item) => item.ok).length;
+  const failed = value.failed ?? (total - succeeded);
+  const lines = [`批量${label}完成：共 ${total} 个，成功 ${succeeded}，失败 ${failed}`];
+  if (type === "xml") {
+    (value.folders || []).forEach((folder) => {
+      (folder.logs || []).forEach((line) => lines.push(line));
+    });
+  }
+  $("extra").innerHTML = "";
+  const failLines = [];
+  results.forEach((res, index) => {
+    const path = res.path || paths[index] || "";
+    const name = fileName(path);
+    const result = res.result || {};
+    if (res.ok) {
+      if (type === "xml") {
+        const splitFiles = result.split_files || [];
+        if (splitFiles.length) lines.push(`✓ ${name}：已拆分为 ${splitFiles.length} 个子文件 → ${result.split_folder}`);
+        else if (result.split_folder) lines.push(`✓ ${name}：${result.split_folder}（未生成子文件，详见日志）`);
+        else lines.push(`✓ ${name}：无需拆分`);
+      } else if (type === "tar") {
+        const dumps = result.dump_files || [];
+        lines.push(`✓ ${name} → ${result.output_dir}（找到 ${dumps.length} 个 .dump）`);
+        dumps.forEach((dump) => lines.push(`  - ${dump}`));
+      } else if (type === "ba") {
+        const baks = result.bak_files || [];
+        lines.push(`✓ ${name} → ${result.output_dir}（解出 ${baks.length} 个 .bak）`);
+        baks.forEach((bak) => lines.push(`  - ${bak}`));
+      }
+    } else {
+      const message = res.error?.message || "未知错误";
+      const line = `✗ ${name}：${message}`;
+      lines.push(line);
+      failLines.push(line);
+    }
+    const block = document.createElement("pre");
+    block.className = "plain";
+    const logText = res.ok
+      ? (result.logs || []).join("\n")
+      : [res.error?.code, res.error?.message].filter(Boolean).join("\n");
+    block.textContent = `${name}\n${logText}`;
+    $("extra").appendChild(block);
+  });
+  $("result").textContent = lines.join("\n");
+  $("status").textContent = failed > 0 ? "部分失败" : "完成";
+  let message = `批量处理完成\n共 ${total} 个：成功 ${succeeded}，失败 ${failed}`;
+  if (failed > 0) message += `\n\n失败：\n${failLines.join("\n")}`;
+  alert(message);
+  if (type === "ba") {
+    const { baks, archives } = extractedBaks(results);
+    await continueExtractedBaks(baks, archives);
+  }
+}
+
+// 汇总各 .ba_ 解出的 .bak（多年度备份集会解出多个；同一路径只保留一次）
+function extractedBaks(results) {
+  const baks = [];
+  let archives = 0;
+  (results || []).forEach((res) => {
+    const files = res && res.ok && res.result ? res.result.bak_files || [] : [];
+    if (!files.length) return;
+    archives += 1;
+    files.forEach((bak) => {
+      if (bak && !baks.includes(bak)) baks.push(bak);
+    });
+  });
+  return { baks, archives };
+}
+
+// 解出的 .bak 自动接续：解出多个（多年度备份集）时由用户选择是否批量导入数据库
+async function continueExtractedBaks(baks, archives) {
+  if (!baks.length) return;
+  const from = archives > 1 ? `，来自 ${archives} 个 .ba_` : "";
+  const proceed = confirm(
+    `解压完成\n\n共解出 ${baks.length} 个 .bak${from}。\n\n` +
+    "是否接着处理这些 .bak，批量导入数据库？\n\n" +
+    "接下来会逐个诊断、读取备份头并生成还原方案，最后由你统一确认后才会执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015），也可以只勾选其中几个年度。\n" +
+    "选择「取消」则到此为止，解压结果已保留在输出目录。"
+  );
+  if (proceed) await flowBakBatch(baks);
 }
 
 async function flowTar() {
@@ -247,13 +567,18 @@ async function flowBa() {
   const result = await runCliAction("ba", state.path);
   showLogs(result);
   const baks = result.bak_files || [];
-  $("result").textContent = [result.logs || [], `BA_ 文件处理完成！解压后的 .bak 在：${result.output_dir}`].flat().join("\n");
+  const lines = [result.logs || [], `BA_ 文件处理完成！解压后的 .bak 在：${result.output_dir}`].flat();
+  if (baks.length > 1) {
+    lines.push(`解出 ${baks.length} 个 .bak：`);
+    baks.forEach((bak) => lines.push(`  - ${bak}`));
+  }
+  $("result").textContent = lines.join("\n");
   if (baks.length === 1) {
     await flowBak(baks[0]);
     return;
   }
   if (baks.length > 1) {
-    alert(`已解压并转换 ${baks.length} 个文件\n输出：${result.output_dir}\n\n解出了 ${baks.length} 个 .bak，无法判断要还原哪一个：请把要还原的那个 .bak 作为输入文件重新处理。`);
+    await continueExtractedBaks(baks, 1);
     return;
   }
   alert(`已解压并转换 0 个文件\n输出：${result.output_dir}`);
@@ -273,16 +598,55 @@ async function flowBak(path) {
     `格式：${format}\nSQL Server 版本：${inspected.version || "未识别"}\n备份类型：${inspected.backup_type || "未知"}\n\n` +
     (needsQuery ? "该备份需要通过实例读取备份头。" : "连接信息使用「SQL Server / PostgreSQL 设置」中的配置。")
   );
+  let selection; // 备份集勾选结果：undefined = 还没勾选（多备份集时在还原前补问）；null = 全部还原；数组 = 只还原这些 Position
   if (askHeader) {
     const header = await flowHeader(path);
     if (!header) return;
+    const entries = headerSets(header);
+    if (entries.length > 1) {
+      selection = await chooseBackupSets(entries);
+      if (selection === undefined) {
+        $("status").textContent = "已取消";
+        return;
+      }
+      $("result").textContent = `${headerSummaryLines(header).join("\n")}\n${describeSelection(selection, entries)}`;
+    }
   }
   if (!confirm("是否直接还原到数据库服务器？\n\n将先读取备份头生成方案，再由你确认后执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015）。\n连接信息使用「SQL Server / PostgreSQL 设置」中的配置。")) return;
-  await flowSqlRestore(path);
+  await flowSqlRestore(path, selection);
 }
 
-async function flowHeader(path) {
-  $("status").textContent = "读取备份头";
+function headerSets(header) {
+  return (header.backup_sets || []).map((set) => ({
+    position: set.position,
+    database: (set.summary || {}).database,
+    backup_type: (set.summary || {}).backup_type,
+    backup_start: (set.summary || {}).backup_start,
+  }));
+}
+
+function headerSummaryLines(result) {
+  const summary = result.summary || {};
+  const lines = [
+    `数据库：${summary.database || "未知"}`,
+    `备份类型：${summary.backup_type || "未知"}`,
+    `来源服务器：${summary.server || "未知"}`,
+    `备份时间：${summary.backup_start || "未知"}`,
+    `软件版本：${summary.software || "未知"}`,
+    `文件数：${(result.files || []).length}`,
+  ];
+  const backupCount = result.backup_count || 1;
+  if (backupCount > 1) {
+    lines.push(`备份集：共 ${backupCount} 个（多年度备份）`);
+    (result.backup_sets || []).forEach((item) => {
+      const setSummary = item.summary || {};
+      lines.push(`  Position ${item.position}：${setSummary.database || "未知"}（${setSummary.backup_start || "时间未知"}）`);
+    });
+  }
+  return lines;
+}
+
+async function fetchHeader(path) {
   try {
     const raw = await invoke("run_header", {
       path,
@@ -294,45 +658,37 @@ async function flowHeader(path) {
       dataDir: "",
       logDir: "",
     });
-    const result = JSON.parse(raw);
-    const summary = result.summary || {};
-    const lines = [
-      `数据库：${summary.database || "未知"}`,
-      `备份类型：${summary.backup_type || "未知"}`,
-      `来源服务器：${summary.server || "未知"}`,
-      `备份时间：${summary.backup_start || "未知"}`,
-      `软件版本：${summary.software || "未知"}`,
-      `文件数：${(result.files || []).length}`,
-    ];
-    const backupCount = result.backup_count || 1;
-    if (backupCount > 1) {
-      lines.push(`备份集：共 ${backupCount} 个（多年度备份）`);
-      (result.backup_sets || []).forEach((item) => {
-        const setSummary = item.summary || {};
-        lines.push(`  Position ${item.position}：${setSummary.database || "未知"}（${setSummary.backup_start || "时间未知"}）`);
-      });
-    }
-    $("result").textContent = lines.join("\n");
-    $("extra").innerHTML = "";
-    if (result.script_text) {
-      const block = document.createElement("pre");
-      block.className = "plain";
-      block.textContent = `\n${result.script_text}`;
-      $("extra").appendChild(block);
-    }
-    $("status").textContent = "完成";
-    return result;
+    return { ok: true, result: JSON.parse(raw) };
   } catch (error) {
-    const message = errorText(error);
+    return { ok: false, error };
+  }
+}
+
+async function flowHeader(path) {
+  $("status").textContent = "读取备份头";
+  const response = await fetchHeader(path);
+  if (!response.ok) {
+    const message = errorText(response.error);
     $("result").textContent = message;
     $("extra").innerHTML = "";
     $("status").textContent = "失败";
     alert(`读取备份头失败：\n${message}`);
     return null;
   }
+  const result = response.result;
+  $("result").textContent = headerSummaryLines(result).join("\n");
+  $("extra").innerHTML = "";
+  if (result.script_text) {
+    const block = document.createElement("pre");
+    block.className = "plain";
+    block.textContent = `\n${result.script_text}`;
+    $("extra").appendChild(block);
+  }
+  $("status").textContent = "完成";
+  return result;
 }
 
-async function sqlRestoreCall(path, replace, yes) {
+async function sqlRestoreCall(path, replace, yes, positions = null) {
   const raw = await invoke("run_restore", {
     path,
     server: $("server").value,
@@ -347,12 +703,29 @@ async function sqlRestoreCall(path, replace, yes) {
     pgBin: "",
     replace,
     yes,
+    positions,
   });
   return JSON.parse(raw);
 }
 
-async function flowSqlRestore(path) {
-  let plan = await sqlRestoreCall(path, false, false);
+// positionsOf：selection 为数组（只还原部分备份集）时返回 Position 数组，否则 null（全部还原）
+function positionsOf(selection) {
+  return Array.isArray(selection) ? selection : null;
+}
+
+async function flowSqlRestore(path, selection) {
+  let plan = await sqlRestoreCall(path, false, false, positionsOf(selection));
+  if (selection === undefined && planSets(plan).length > 1) {
+    // 文件里有多个备份集但事先没勾选（例如跳过了读取备份头）：还原前补问一次
+    const entries = planSets(plan);
+    const chosen = await chooseBackupSets(entries);
+    if (chosen === undefined) {
+      $("status").textContent = "已取消";
+      return;
+    }
+    selection = chosen;
+    if (Array.isArray(selection)) plan = await sqlRestoreCall(path, false, false, positionsOf(selection));
+  }
   showPlan(plan);
   if (plan.exists) {
     const existing = (plan.databases || []).filter((item) => item.exists).map((item) => item.database);
@@ -362,12 +735,12 @@ async function flowSqlRestore(path) {
       "继续会用备份覆盖它们，原有数据无法恢复。\n确定覆盖吗？"
     );
     if (!overwrite) return;
-    plan = await sqlRestoreCall(path, true, false);
+    plan = await sqlRestoreCall(path, true, false, positionsOf(selection));
     showPlan(plan);
   }
   if (!confirmSqlPlan(plan)) return;
   $("status").textContent = "正在还原";
-  const outcome = await sqlRestoreCall(path, Boolean(plan.replace), true);
+  const outcome = await sqlRestoreCall(path, Boolean(plan.replace), true, positionsOf(selection));
   $("result").textContent = summarizeOutcome(outcome);
   $("extra").innerHTML = "";
   await refreshRestored();
@@ -376,9 +749,9 @@ async function flowSqlRestore(path) {
   alert(`还原完成\n已还原 ${names.length || 1} 个数据库：${list}\n实例：${outcome.server || plan.server}`);
 }
 
-async function pgRestoreCall(dbName, replace, yes) {
+async function pgRestoreCall(path, dbName, replace, yes) {
   const raw = await invoke("run_restore", {
-    path: state.path,
+    path,
     server: "",
     auth: "windows",
     user: $("pg-user").value,
@@ -426,34 +799,360 @@ async function flowDump() {
   const input = prompt("目标数据库名（留空使用归档中的库名）：", archive.source_db || "");
   if (input === null) return;
   const dbName = input.trim();
-  let plan = await pgRestoreCall(dbName, false, false);
+  let plan = await pgRestoreCall(state.path, dbName, false, false);
   showPlan(plan);
   if (plan.exists) {
     const overwrite = confirm(
       `服务器上已有数据库 ${plan.database}。\n\n` +
-      "继续会用备份覆盖它：先把备份完整还原成一个临时库，确认成功后才删除现在这个库，原有数据无法恢复。\n确定覆盖吗？"
+      "继续会先删除这个已有的库（会断开连接到它的会话），再用备份重新还原；原有数据无法恢复，若之后还原失败，原库也不会自动恢复。\n确定覆盖吗？"
     );
     if (!overwrite) return;
-    plan = await pgRestoreCall(dbName, true, false);
+    plan = await pgRestoreCall(state.path, dbName, true, false);
     showPlan(plan);
   }
   if (!confirmPgPlan(plan, archive, state.path)) return;
   $("status").textContent = "正在还原";
-  const outcome = await pgRestoreCall(dbName, Boolean(plan.replace), true);
+  const outcome = await pgRestoreCall(state.path, dbName, Boolean(plan.replace), true);
   $("result").textContent = summarizeOutcome(outcome);
   $("extra").innerHTML = "";
   if (outcome.recorded) await refreshRestored();
   alert(`还原完成\n数据库 ${outcome.database} 已还原到 ${plan.host}:${plan.port}。`);
 }
 
+async function flowBakBatch(paths) {
+  const list = (paths || []).slice();
+  const total = list.length;
+  const lines = [];
+  const flush = () => { $("result").textContent = lines.join("\n"); };
+  $("extra").innerHTML = "";
+  const items = [];
+  for (let index = 0; index < total; index++) {
+    const path = list[index];
+    const item = { path, name: fileName(path), error: "", plan: null, planError: "", conflicts: [], positions: null };
+    $("status").textContent = `诊断 ${index + 1}/${total}`;
+    try {
+      const inspected = await runCliAction("inspect", path);
+      const format = inspected.format || "unknown";
+      if (format === "unknown") {
+        item.error = `不是 SQL Server 备份：${(inspected.hints || [])[0] || "无法识别文件格式"}`;
+      } else {
+        item.inspected = inspected;
+      }
+    } catch (error) {
+      item.error = errorText(error);
+    }
+    if (item.error) lines.push(`✗ ${item.name}：${item.error}`);
+    else lines.push(`${item.name}：${item.inspected.format}，${item.inspected.version || "版本未识别"}，${item.inspected.backup_type || "未知类型"}`);
+    items.push(item);
+    flush();
+  }
+  const valid = items.filter((item) => !item.error);
+  if (!valid.length) {
+    $("status").textContent = "失败";
+    alert(`批量诊断完成：${total} 个文件都无法识别为 SQL Server 备份，详见结果区。`);
+    return;
+  }
+  if (confirm(
+    `是否通过 SQL Server 实例读取这 ${valid.length} 个备份的备份头并生成还原脚本？\n\n` +
+    "连接信息使用「SQL Server / PostgreSQL 设置」中的配置。"
+  )) {
+    for (let index = 0; index < valid.length; index++) {
+      const item = valid[index];
+      $("status").textContent = `读取备份头 ${index + 1}/${valid.length}`;
+      const header = await fetchHeader(item.path);
+      if (header.ok) {
+        const headerLines = headerSummaryLines(header.result);
+        lines.push(`${item.name}：${headerLines[0]}`);
+        headerLines.slice(1).forEach((line) => lines.push(`  ${line}`));
+      } else {
+        lines.push(`✗ ${item.name}：读取备份头失败：${errorText(header.error)}`);
+      }
+      flush();
+    }
+  }
+  if (!confirm(
+    `是否将这 ${valid.length} 个备份还原到数据库服务器？\n\n` +
+    "下一步先连接实例为每个备份生成还原方案（只读，不改动任何数据库），再由你统一确认后才会执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015），也可以只勾选其中几个年度。\n" +
+    "连接信息使用「SQL Server / PostgreSQL 设置」中的配置。"
+  )) {
+    $("status").textContent = "已取消";
+    return;
+  }
+  for (let index = 0; index < valid.length; index++) {
+    const item = valid[index];
+    $("status").textContent = `生成方案 ${index + 1}/${valid.length}`;
+    try {
+      item.plan = await sqlRestoreCall(item.path, false, false);
+    } catch (error) {
+      item.plan = null;
+      item.planError = errorText(error);
+    }
+  }
+  // 含多个备份集的备份（多年度账套）：弹出复选框，只还原用户勾选的备份集
+  const multi = valid.filter((item) => item.plan && !item.planError && planSets(item.plan).length > 1);
+  if (multi.length) {
+    const chosen = await pickBackupSets(multi.map((item) => ({
+      title: `${item.name}（共 ${planSets(item.plan).length} 个备份集）`,
+      sets: planSets(item.plan),
+    })));
+    if (!chosen) {
+      $("status").textContent = "已取消";
+      return;
+    }
+    for (let index = 0; index < multi.length; index++) {
+      const item = multi[index];
+      const entries = planSets(item.plan);
+      item.positions = chosen[index].length < entries.length ? chosen[index] : null;
+      if (item.positions) {
+        $("status").textContent = `生成方案 ${index + 1}/${multi.length}`;
+        try {
+          item.plan = await sqlRestoreCall(item.path, false, false, item.positions);
+        } catch (error) {
+          item.plan = null;
+          item.planError = errorText(error);
+        }
+      }
+      if (!item.planError) lines.push(`${item.name}：${describeSelection(item.positions, entries)}`);
+    }
+    flush();
+  }
+  const owners = new Map();
+  valid.forEach((item) => {
+    if (item.planError || !item.plan) return;
+    planSets(item.plan).forEach((set) => {
+      const key = String(set.database || "").toLowerCase();
+      if (!key) return;
+      const owner = owners.get(key);
+      if (owner && owner !== item) item.conflicts.push(`${set.database}（与 ${owner.name} 重复）`);
+      else if (!owner) owners.set(key, item);
+    });
+  });
+  valid.forEach((item) => {
+    if (item.planError) {
+      lines.push(`✗ ${item.name}：生成方案失败：${item.planError}`);
+    } else if (item.conflicts.length) {
+      lines.push(`! ${item.name}：目标库重复，已跳过：${item.conflicts.join("、")}`);
+    } else {
+      lines.push(`${item.name}（实例 ${item.plan.server}）：`);
+      planSets(item.plan).forEach((set) => {
+        const position = set.position != null ? `（Position ${set.position}）` : "";
+        lines.push(`  → ${set.database}${position}${set.exists ? "（已存在，将覆盖）" : "（不存在）"}`);
+      });
+    }
+  });
+  flush();
+  const ready = valid.filter((item) => item.plan && !item.planError && !item.conflicts.length);
+  if (!ready.length) {
+    $("status").textContent = "失败";
+    alert("没有可还原的备份，详见结果区。");
+    return;
+  }
+  const existing = [];
+  ready.forEach((item) => {
+    planSets(item.plan).forEach((set) => {
+      if (set.exists) existing.push(`  • ${set.database}（来自 ${item.name}）`);
+    });
+  });
+  if (existing.length) {
+    if (!confirm(
+      `以下 ${existing.length} 个目标库在实例上已存在：\n\n` +
+      `${existing.join("\n")}\n\n` +
+      "继续会用备份覆盖它们，原有数据无法恢复。\n确定全部覆盖吗？选择「取消」则不还原任何数据库。"
+    )) {
+      $("status").textContent = "已取消";
+      return;
+    }
+  }
+  const servers = [];
+  ready.forEach((item) => {
+    if (item.plan.server && !servers.includes(item.plan.server)) servers.push(item.plan.server);
+  });
+  const dbTotal = ready.reduce((sum, item) => sum + planSets(item.plan).length, 0);
+  const detail = ready.map((item, index) => {
+    const sets = planSets(item.plan)
+      .map((set) => `${set.database}${set.exists ? "（已存在，将覆盖）" : "（不存在）"}`)
+      .join("、");
+    return `${index + 1}. ${item.name} → ${sets}`;
+  }).join("\n");
+  if (!confirm(
+    `将通过 ${servers.join("、")} 还原 ${ready.length} 个备份，共 ${dbTotal} 个数据库：\n\n` +
+    `${detail}\n\n确定要还原吗？`
+  )) {
+    $("status").textContent = "已取消";
+    return;
+  }
+  let okCount = 0;
+  let failCount = 0;
+  for (let index = 0; index < ready.length; index++) {
+    const item = ready[index];
+    $("status").textContent = `正在还原 ${index + 1}/${ready.length}`;
+    const replace = planSets(item.plan).some((set) => set.exists);
+    try {
+      const outcome = await sqlRestoreCall(item.path, replace, true, item.positions);
+      okCount++;
+      const sets = outcome.databases || [];
+      const names = outcome.restored_databases || sets.map((set) => set.database).filter(Boolean);
+      lines.push(`✓ ${item.name}：已还原 ${names.join("、")}`);
+      sets.forEach((set) => {
+        const stateText = typeof set.state === "string" ? set.state : (set.state?.state_desc || "未知");
+        lines.push(`  ${set.database}：${stateText}`);
+      });
+    } catch (error) {
+      failCount++;
+      lines.push(`✗ ${item.name}：${errorText(error)}`);
+    }
+    flush();
+  }
+  await refreshRestored();
+  const skipped = total - ready.length;
+  $("status").textContent = failCount > 0 ? "部分失败" : "完成";
+  alert(`批量还原完成\n成功 ${okCount} 个备份，失败 ${failCount} 个，跳过 ${skipped} 个（非备份文件、目标库重复或方案失败）。\n详见结果区。`);
+}
+
+async function flowDumpBatch(paths) {
+  const list = (paths || []).slice();
+  const total = list.length;
+  const lines = [];
+  const flush = () => { $("result").textContent = lines.join("\n"); };
+  $("extra").innerHTML = "";
+  const items = [];
+  for (let index = 0; index < total; index++) {
+    const path = list[index];
+    const item = { path, name: fileName(path), error: "", archive: {}, plan: null, planError: "", conflicts: [] };
+    $("status").textContent = `读取归档信息 ${index + 1}/${total}`;
+    try {
+      const rawInfo = await invoke("run_pg_info", { path, pgBin: $("pg-bin").value });
+      const info = JSON.parse(rawInfo);
+      item.archive = info.archive || {};
+      lines.push(`${item.name}：${item.archive.source_db || "未知"}（PostgreSQL ${item.archive.source_version || "未知"}，${item.archive.size_mb ?? "未知"} MB）`);
+    } catch (error) {
+      item.error = errorText(error);
+      lines.push(`✗ ${item.name}：${item.error}`);
+    }
+    items.push(item);
+    flush();
+  }
+  const valid = items.filter((item) => !item.error);
+  if (!valid.length) {
+    $("status").textContent = "失败";
+    alert(`批量诊断完成：${total} 个文件都无法读取为 PostgreSQL 归档，详见结果区。`);
+    return;
+  }
+  if (!confirm(
+    `是否将这 ${valid.length} 个归档直接还原到 PostgreSQL？\n\n` +
+    "目标库使用各归档中的库名；连接信息使用「SQL Server / PostgreSQL 设置」中的 PostgreSQL 配置。"
+  )) {
+    const host = $("pg-host").value.trim() || "localhost";
+    const port = $("pg-port").value.trim() || "5432";
+    const user = $("pg-user").value.trim() || "postgres";
+    valid.forEach((item) => {
+      lines.push(`未选择直接还原。手动还原可执行（目标库需先建好）：\n\npg_restore -h ${host} -p ${port} -U ${user} -d <目标库> --no-owner --no-privileges "${item.path}"`);
+    });
+    flush();
+    $("status").textContent = "已取消";
+    alert("未选择直接还原。如需直接还原，重新执行并在提示中选择「确定」。");
+    return;
+  }
+  valid.forEach((item) => {
+    const fallback = item.name.replace(/\.[^.]+$/, "");
+    item.dbName = String(item.archive.source_db || "").trim() || fallback;
+  });
+  const owners = new Map();
+  valid.forEach((item) => {
+    const key = item.dbName.toLowerCase();
+    const owner = owners.get(key);
+    if (owner) item.conflicts.push(`${item.dbName}（与 ${owner.name} 重复）`);
+    else owners.set(key, item);
+  });
+  const pending = valid.filter((item) => !item.conflicts.length);
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index];
+    $("status").textContent = `生成方案 ${index + 1}/${pending.length}`;
+    try {
+      item.plan = await pgRestoreCall(item.path, item.dbName, false, false);
+    } catch (error) {
+      item.plan = null;
+      item.planError = errorText(error);
+    }
+  }
+  valid.forEach((item) => {
+    if (item.conflicts.length) {
+      lines.push(`! ${item.name}：目标库重复，已跳过：${item.conflicts.join("、")}`);
+    } else if (item.planError) {
+      lines.push(`✗ ${item.name}：生成方案失败：${item.planError}`);
+    } else {
+      const plan = item.plan;
+      lines.push(`${item.name} → ${plan.database}${plan.exists ? "（已存在，将覆盖）" : "（不存在）"}（${plan.host}:${plan.port}）`);
+    }
+  });
+  flush();
+  const ready = valid.filter((item) => item.plan && !item.planError && !item.conflicts.length);
+  if (!ready.length) {
+    $("status").textContent = "失败";
+    alert("没有可还原的归档，详见结果区。");
+    return;
+  }
+  const existing = ready.filter((item) => item.plan.exists)
+    .map((item) => `  • ${item.plan.database}（来自 ${item.name}）`);
+  if (existing.length) {
+    if (!confirm(
+      `以下 ${existing.length} 个目标库在服务器上已存在：\n\n` +
+      `${existing.join("\n")}\n\n` +
+      "继续会先删除这些已有的库，再用备份重新还原，原有数据无法恢复。\n确定全部覆盖吗？选择「取消」则不还原任何数据库。"
+    )) {
+      $("status").textContent = "已取消";
+      return;
+    }
+  }
+  const first = ready[0].plan;
+  const detail = ready.map((item, index) =>
+    `${index + 1}. ${item.name} → ${item.plan.database}${item.plan.exists ? "（已存在，将覆盖）" : "（不存在）"}`
+  ).join("\n");
+  if (!confirm(
+    `将连接 ${first.host}:${first.port}（PostgreSQL ${first.server_version || "未知"}），用户 ${first.user}。\n\n` +
+    `将创建或覆盖以下 ${ready.length} 个数据库：\n\n${detail}\n\n确定要还原吗？`
+  )) {
+    $("status").textContent = "已取消";
+    return;
+  }
+  let okCount = 0;
+  let failCount = 0;
+  let recorded = false;
+  for (let index = 0; index < ready.length; index++) {
+    const item = ready[index];
+    $("status").textContent = `正在还原 ${index + 1}/${ready.length}`;
+    try {
+      const outcome = await pgRestoreCall(item.path, item.dbName, Boolean(item.plan.exists), true);
+      okCount++;
+      if (outcome.recorded) recorded = true;
+      lines.push(`✓ ${item.name}：数据库 ${outcome.database} 已还原`);
+    } catch (error) {
+      failCount++;
+      lines.push(`✗ ${item.name}：${errorText(error)}`);
+    }
+    flush();
+  }
+  if (recorded) await refreshRestored();
+  const skipped = total - ready.length;
+  $("status").textContent = failCount > 0 ? "部分失败" : "完成";
+  alert(`批量还原完成\n成功 ${okCount} 个归档，失败 ${failCount} 个，跳过 ${skipped} 个（无法识别、目标库重复或方案失败）。\n详见结果区。`);
+}
+
 function collectSettings() {
+  // 密码只在勾选「记住密码」时交给主程序；主程序用当前 Windows 账号加密后才写入设置文件。
+  const rememberPassword = $("remember-password").checked;
+  const rememberPgPassword = $("remember-pg-password").checked;
   return {
     server: $("server").value.trim(),
     auth: $("auth").value,
     user: $("user").value.trim(),
+    remember_password: rememberPassword,
+    password: rememberPassword ? $("password").value : "",
     pg_host: $("pg-host").value.trim(),
     pg_port: $("pg-port").value.trim(),
     pg_user: $("pg-user").value.trim(),
+    remember_pg_password: rememberPgPassword,
+    pg_password: rememberPgPassword ? $("pg-password").value : "",
     pg_bin: $("pg-bin").value.trim(),
   };
 }
@@ -481,6 +1180,11 @@ async function loadSettings() {
     if (value.pg_port) $("pg-port").value = value.pg_port;
     if (value.pg_user) $("pg-user").value = value.pg_user;
     if (value.pg_bin) $("pg-bin").value = value.pg_bin;
+    // 勾选过「记住密码」且主程序解密成功时才有 password / pg_password；解不开（换了电脑或 Windows 账号）则留空，重新输入即可。
+    $("remember-password").checked = value.remember_password === true;
+    $("remember-pg-password").checked = value.remember_pg_password === true;
+    if (typeof value.password === "string") $("password").value = value.password;
+    if (typeof value.pg_password === "string") $("pg-password").value = value.pg_password;
   } catch (error) {
     // 读取失败时使用页面默认值
   }
@@ -658,18 +1362,29 @@ async function restoredBatch(action) {
   }
 }
 
-async function handleIncomingFile(path) {
-  if (!path || typeof path !== "string") return;
+async function handleIncomingFiles(rawPaths) {
   if (state.running) {
     alert("正在处理文件，请稍候再试。");
     return;
   }
+  const paths = await invoke("expand_input_paths", { paths: rawPaths });
+  if (!paths || !paths.length) {
+    alert("没有找到受支持的文件（.bak / .tar / .tar.gz / .tgz / .ba_ / .xml / .dump）。");
+    return;
+  }
   activateTab("files");
-  setInputFile(path);
+  const result = setInputFiles(paths);
+  const notice = ignoredNotice(result);
+  if (notice) alert(notice);
   if (!state.action) {
     $("result").textContent = "不支持的文件格式";
     $("status").textContent = "失败";
     alert("不支持的文件格式");
+    return;
+  }
+  if (state.paths.length >= 2) {
+    $("result").textContent = `已加入 ${state.paths.length} 个文件，点击「执行」开始批量处理。`;
+    $("status").textContent = "待执行";
     return;
   }
   await executeFlow();
@@ -682,12 +1397,14 @@ function listenDragDrop() {
     eventApi.listen(name, (event) => {
       const payload = event?.payload;
       const paths = Array.isArray(payload) ? payload : (payload?.paths || []);
-      if (paths.length) handleIncomingFile(paths[0]);
+      if (paths.length) handleIncomingFiles(paths);
     }).catch(() => {});
   }
 }
 
-$("pick-input").addEventListener("click", pickFile);
+$("pick-input").addEventListener("click", pickFiles);
+$("pick-folder").addEventListener("click", pickFolderFiles);
+$("clear-input").addEventListener("click", () => setInputFiles([]));
 $("pick-output").addEventListener("click", pickOutput);
 document.querySelectorAll(".tab-btn").forEach((button) => {
   button.addEventListener("click", () => activateTab(button.dataset.tab));
@@ -714,10 +1431,14 @@ renderRestored();
 loadSettings().then(async () => {
   await refreshRestored();
   try {
-    const path = await invoke("initial_file");
-    if (path) await handleIncomingFile(path);
+    const files = await invoke("initial_files");
+    if (Array.isArray(files) && files.length) await handleIncomingFiles(files);
   } catch (error) {
     // 没有启动文件参数
   }
 });
 render();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { state, detect, buildBatch, setInputFiles, handleIncomingFiles, executeFlow, batchFiles, flowBakBatch, flowDumpBatch };
+}

@@ -48,3 +48,22 @@ pre.plain { background: #f1f4f9; color: #172033; }
 .record-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .record-sub { color: var(--muted); font-size: 12px; word-break: break-all; }
 .record-list .empty { padding: 16px; color: var(--muted); font-size: 13px; }
+.row button { flex: 0 0 auto; white-space: nowrap; }
+.file-list { border: 1px solid var(--line); border-radius: 8px; max-height: 170px; overflow: auto; list-style: none; margin: 8px 0 0; padding: 4px 0; background: #fbfcfe; }
+.file-list[hidden] { display: none; }
+.file-item { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-bottom: 1px solid #edf0f5; font-size: 13px; }
+.file-item:last-child { border-bottom: none; }
+.file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-remove { flex: 0 0 auto; padding: 3px 8px; font-size: 12px; color: var(--muted); }
+
+/* 备份集选择弹窗（一个备份文件里有多个备份集时弹出） */
+.modal { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(16, 24, 40, .55); }
+.modal.hidden { display: none; }
+.modal-card { display: flex; flex-direction: column; width: min(640px, 100%); max-height: 86vh; padding: 18px 20px; border-radius: 12px; background: #fff; box-shadow: 0 20px 50px rgba(16, 24, 40, .3); }
+.modal-card h2 { margin: 0; font-size: 16px; }
+.modal-card .hint { margin: 6px 0 0; }
+.modal-card .record-list { max-height: 52vh; }
+.modal-toolbar { display: flex; gap: 8px; margin-top: 12px; }
+.modal-toolbar button { padding: 5px 10px; font-size: 12px; }
+.modal-card .actions { justify-content: flex-end; margin-top: 14px; }
+.picker-group { padding: 8px 10px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
