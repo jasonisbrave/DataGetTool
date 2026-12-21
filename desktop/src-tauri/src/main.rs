@@ -143,19 +143,20 @@ fn run_cli_with_env(app: &tauri::AppHandle, args: &[String], envs: &[(&str, &str
     Ok(stdout)
 }
 
-#[tauri::command]
-fn run_header(
-    app: tauri::AppHandle,
-    path: String,
-    server: String,
-    auth: String,
-    user: String,
-    password: String,
-    db_name: String,
-    data_dir: String,
-    log_dir: String,
-) -> Result<String, String> {
-    let mut args = vec!["header".to_string(), "--path".to_string(), path];
+/// 拼装 `header` 子命令参数；`password` 非空时通过环境变量 `DATAGETTOOL_HEADER_PASSWORD` 传递，不放进命令行。
+#[allow(clippy::too_many_arguments)]
+fn header_args(
+    path: &str,
+    server: &str,
+    auth: &str,
+    user: &str,
+    password: &str,
+    db_name: &str,
+    data_dir: &str,
+    log_dir: &str,
+    script_out: &str,
+) -> Vec<String> {
+    let mut args = vec!["header".to_string(), "--path".to_string(), path.to_string()];
     if !server.trim().is_empty() {
         args.push("--server".to_string());
         args.push(server.trim().to_string());
@@ -178,9 +179,32 @@ fn run_header(
         args.push("--log-dir".to_string());
         args.push(log_dir.trim().to_string());
     }
+    if !script_out.trim().is_empty() {
+        args.push("--script-out".to_string());
+        args.push(script_out.trim().to_string());
+    }
     if !password.is_empty() {
         args.push("--password-env".to_string());
         args.push("DATAGETTOOL_HEADER_PASSWORD".to_string());
+    }
+    args
+}
+
+#[tauri::command]
+fn run_header(
+    app: tauri::AppHandle,
+    path: String,
+    server: String,
+    auth: String,
+    user: String,
+    password: String,
+    db_name: String,
+    data_dir: String,
+    log_dir: String,
+    script_out: String,
+) -> Result<String, String> {
+    let args = header_args(&path, &server, &auth, &user, &password, &db_name, &data_dir, &log_dir, &script_out);
+    if !password.is_empty() {
         return run_cli_with_env(&app, &args, &[("DATAGETTOOL_HEADER_PASSWORD", &password)]);
     }
     run_cli(&app, &args)
@@ -625,5 +649,51 @@ mod tests {
         assert_eq!(loaded["remember_password"], json!(true));
         assert_eq!(loaded["server"], json!("."));
         assert_eq!(loaded_settings("not json"), "{}");
+    }
+
+    #[test]
+    fn header_args_includes_script_out_and_all_optional_fields() {
+        let args = header_args(
+            "C:\\data\\a.bak",
+            "SRV\\INST",
+            "sql",
+            " sa ",
+            "p@ss",
+            " DB ",
+            "C:\\data",
+            "C:\\log",
+            "C:\\data\\a.bak.restore.sql",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "header", "--path", "C:\\data\\a.bak",
+                "--server", "SRV\\INST",
+                "--auth", "sql",
+                "--user", "sa",
+                "--db-name", "DB",
+                "--data-dir", "C:\\data",
+                "--log-dir", "C:\\log",
+                "--script-out", "C:\\data\\a.bak.restore.sql",
+                "--password-env", "DATAGETTOOL_HEADER_PASSWORD",
+            ]
+        );
+    }
+
+    #[test]
+    fn header_args_omits_empty_fields_and_blank_script_out() {
+        let minimal = header_args("C:\\data\\a.bak", "", "windows", "", "", "", "", "", "  ");
+        assert_eq!(minimal, vec!["header", "--path", "C:\\data\\a.bak", "--auth", "windows"]);
+        // 非 sql 的 auth 一律按 windows 传；script_out 两端空白被去除
+        let trimmed = header_args("C:\\data\\a.bak", " SRV ", "other", "", "", "", "", "", " C:\\out\\x.restore.sql ");
+        assert_eq!(
+            trimmed,
+            vec![
+                "header", "--path", "C:\\data\\a.bak",
+                "--server", "SRV",
+                "--auth", "windows",
+                "--script-out", "C:\\out\\x.restore.sql",
+            ]
+        );
     }
 }

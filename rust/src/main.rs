@@ -625,17 +625,20 @@ fn command_tar(args: &[String]) -> AppResult<Value> {
 fn tar_one(source: &Path, output: &Path) -> AppResult<Value> {
     fs::create_dir_all(output).map_err(|error| AppError::input(format!("创建输出目录失败：{error}")))?;
     let lower = source.file_name().and_then(|name| name.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !lower.ends_with(".tar") && !lower.ends_with(".tar.gz") && !lower.ends_with(".tgz") {
+        return Err(AppError::input("只支持 .tar / .tar.gz / .tgz"));
+    }
     let mut logs = Vec::new();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
-        let decoder = GzDecoder::new(file);
-        unpack_tar(decoder, output, &mut logs)?;
-        logs.insert(0, "已解压 gzip 外层".into());
+    let file = File::open(source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
+    // 文件头说了算：叫 .tar 但实际是 gzip 的也按压缩包解（旧版 tarfile.open("r:*") 同样按文件头识别）。
+    let gzipped = read_magic(source)?.starts_with(b"\x1f\x8b");
+    if gzipped {
+        unpack_tar(GzDecoder::new(file), output, &mut logs)?;
+        logs.insert(0, if lower.ends_with(".tar") { "文件头是 gzip 压缩包，已按压缩包解开" } else { "已解压 gzip 外层" }.into());
     } else if lower.ends_with(".tar") {
-        let file = File::open(source).map_err(|error| AppError::input(format!("打开 TAR 失败：{error}")))?;
         unpack_tar(file, output, &mut logs)?;
     } else {
-        return Err(AppError::input("只支持 .tar / .tar.gz / .tgz"));
+        return Err(AppError::input("文件头不是 gzip（1f 8b），扩展名与内容不符：请改成 .tar 后重试"));
     }
     let mut dumps = Vec::new();
     collect_files(output, &mut dumps, &|path| path.extension().and_then(|value| value.to_str()).map(|value| value.eq_ignore_ascii_case("dump")).unwrap_or(false));
@@ -831,6 +834,20 @@ fn ba_one(source: &Path, output: &Path) -> AppResult<Value> {
     // 重复处理同一文件时，上次改名得到的 .bak 和这次新解出再改名的会是同一路径。
     baks.sort();
     baks.dedup();
+    // 每个解出的备份各给一行诊断（版本、内部版本号、备份类型），和旧版一致，省得再逐个 inspect。
+    for bak in &baks {
+        let bak_path = Path::new(bak);
+        let signature = read_signature(bak_path);
+        let (version, code) = sql_version(bak_path);
+        let note = if signature.get("format").and_then(Value::as_str) == Some(FORMAT_MSSQLBAK) { "，需 SQL Server 2022+ 实例读取（低版本报 Msg 3241 / SQLSTATE 37000）" } else { "" };
+        logs.push(format!(
+            "  {}：{}（{}），{}{note}",
+            bak_path.file_name().and_then(|name| name.to_str()).unwrap_or(""),
+            version.as_deref().unwrap_or("未识别 SQL Server 版本"),
+            code.map(|value| value.to_string()).unwrap_or_else(|| "—".into()),
+            backup_type(bak_path, &signature)
+        ));
+    }
     Ok(json!({
         "ok": true,
         "action": "ba",
@@ -950,27 +967,34 @@ fn xml_tag_end(content: &str, lt: usize, limit: usize) -> usize {
     limit
 }
 
+/// 从 start 起跳过空白（含全角空格、不换行空格等 Unicode 空白），返回第一个非空白字符的字节位置；到末尾返回 None。
+fn skip_whitespace(text: &str, start: usize) -> Option<usize> {
+    let mut look = start;
+    for value in text[start..].chars() {
+        if !value.is_whitespace() {
+            return Some(look);
+        }
+        look += value.len_utf8();
+    }
+    None
+}
+
+/// 片段按「标签间隙」折行后的行数估计：与旧版 `len(re.findall(r">\s*<")) + 1` 一致（每个 `>` 加空白再加 `<` 算一行）。
 fn line_count(fragment: &str) -> usize {
-    let bytes = fragment.as_bytes();
     let mut count = 1usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'>' {
-            let mut look = index + 1;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
-            }
-            if look < bytes.len() && bytes[look] == b'<' {
+    for (position, _) in fragment.match_indices('>') {
+        if let Some(look) = skip_whitespace(fragment, position + 1) {
+            if fragment.as_bytes()[look] == b'<' {
                 count += 1;
             }
         }
-        index += 1;
     }
     count
 }
 
 fn xml_tag_name(tag: &str) -> String {
-    let trimmed = tag.trim_start_matches('<').trim_start();
+    // 闭标签 `</name>` 前面的 `/` 也要去掉，否则取到空名字、永远匹配不上栈里的开标签
+    let trimmed = tag.trim_start_matches(['<', '/', ' ', '\t', '\r', '\n']);
     trimmed
         .split(|value: char| value.is_whitespace() || value == '/' || value == '>')
         .next()
@@ -978,80 +1002,167 @@ fn xml_tag_name(tag: &str) -> String {
         .to_string()
 }
 
-fn top_level_elements(content: &str, inner_start: usize, inner_end: usize) -> Vec<(usize, usize, usize)> {
-    let mut elements = Vec::new();
+/// 从 start 处的 `<` 起找到这个标记节点的结束位置（不含）：注释、CDATA、处理指令按各自的结束符，
+/// 普通标签按引号感知的 `>`（属性值里的 `>` 不算）。没闭合时返回 None。
+fn xml_markup_end(content: &str, start: usize) -> Option<usize> {
+    let rest = &content[start..];
+    let closer = if rest.starts_with("<!--") {
+        Some("-->")
+    } else if rest.starts_with("<![CDATA[") {
+        Some("]]>")
+    } else if rest.starts_with("<?") {
+        Some("?>")
+    } else {
+        None
+    };
+    if let Some(closer) = closer {
+        return rest.find(closer).map(|index| start + index + closer.len());
+    }
+    let end = xml_tag_end(content, start, content.len());
+    (end < content.len()).then_some(end)
+}
+
+/// `< !DOCTYPE …>` 这类声明的结束位置：内部子集 `[ … ]` 和引号里的 `>` 都不算结束。没闭合返回 None。
+fn xml_declaration_end(content: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (offset, value) in content[start + 2..].char_indices() {
+        if let Some(active) = quote {
+            if value == active {
+                quote = None;
+            }
+        } else {
+            match value {
+                '"' | '\'' => quote = Some(value),
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                '>' if depth == 0 => return Some(start + 2 + offset + 1),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// 一级子元素：(起点, 终点, 预计行数)，范围首尾相接、正好覆盖 inner_start..根闭标签；同时返回根闭标签的位置。
+/// 夹在一级子元素之间的注释、CDATA、处理指令和文本跟着下一个子元素走；根开标签之后、根闭标签之前
+/// 多出来的内容并入首尾元素——这样拼回各部分时不会丢任何节点（旧实现把处理指令当成未闭合的标签，
+/// 之后的所有同级元素都不进任何 part）。
+/// 根闭标签是"一级子元素全部闭合之后遇到的第一个 `</root_name>`"，和子元素在同一次扫描里确定：不能按
+/// "最后一次出现"去找，根元素后面的尾注释、处理指令里只要写了 `</root>`，就会被当成根闭标签，最后一个
+/// 子文件跟着损坏。limit 是扫描上限（传 content.len()），找不到根闭标签时返回 None。
+fn top_level_elements(content: &str, inner_start: usize, limit: usize, root_name: &str) -> (Vec<(usize, usize, usize)>, Option<(usize, usize)>) {
+    let mut elements: Vec<(usize, usize, usize)> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut current_start: Option<usize> = None;
     let mut pos = inner_start;
-    while pos < inner_end {
-        let Some(relative) = content[pos..inner_end].find('<') else { break; };
-        let lt = pos + relative;
-        let rest = &content[lt..inner_end];
-        if rest.starts_with("<!--") {
-            match rest.find("-->") {
-                Some(index) => pos = lt + index + 3,
+    let mut scan = inner_start;
+    let mut root_close: Option<(usize, usize)> = None;
+    while scan < limit {
+        let Some(relative) = content[scan..limit].find('<') else { break; };
+        let lt = scan + relative;
+        let rest = &content[lt..limit];
+        if rest.starts_with("<!--") || rest.starts_with("<![CDATA[") || rest.starts_with("<?") {
+            let closer = if rest.starts_with("<!--") { "-->" } else if rest.starts_with("<![CDATA[") { "]]>" } else { "?>" };
+            match rest.find(closer) {
+                Some(index) => scan = lt + index + closer.len(),
                 None => break,
             }
             continue;
         }
-        if rest.starts_with("<![CDATA[") {
-            match rest.find("]]>") {
-                Some(index) => pos = lt + index + 3,
-                None => break,
-            }
-            continue;
-        }
-        let tag_end = xml_tag_end(content, lt, inner_end);
+        let tag_end = xml_tag_end(content, lt, limit);
         let tag = content[lt..tag_end].trim();
         if tag.starts_with("</") {
-            if !stack.is_empty() {
-                stack.pop();
+            if let Some(depth) = stack.iter().rposition(|name| *name == xml_tag_name(tag)) {
+                stack.truncate(depth);
                 if stack.is_empty() {
                     if let Some(start) = current_start.take() {
                         elements.push((start, tag_end, line_count(&content[start..tag_end])));
+                        pos = tag_end;
                     }
                 }
+            } else if stack.is_empty() && xml_tag_name(tag) == root_name {
+                root_close = Some((lt, tag_end));
+                break;
             }
-            pos = tag_end;
+            scan = tag_end;
             continue;
         }
         if tag.ends_with("/>") {
             if stack.is_empty() {
-                elements.push((lt, tag_end, line_count(&content[lt..tag_end])));
+                elements.push((pos, tag_end, line_count(&content[pos..tag_end])));
+                pos = tag_end;
             }
-            pos = tag_end;
+            scan = tag_end;
             continue;
         }
         if stack.is_empty() {
-            current_start = Some(lt);
+            current_start = Some(pos);
         }
         stack.push(xml_tag_name(tag));
-        pos = tag_end;
+        scan = tag_end;
     }
-    elements
+    let inner_end = root_close.map(|(position, _)| position).unwrap_or(limit);
+    // 最后一个子元素没闭合（文件损坏）时，剩下的内容也不能丢，整段算作一个元素
+    if let Some(start) = current_start.take() {
+        if start < inner_end {
+            elements.push((start, inner_end, line_count(&content[start..inner_end])));
+            pos = inner_end;
+        }
+    }
+    // 根闭标签之前剩下的节点（尾随注释等）并入最后一个元素
+    if pos < inner_end {
+        if let Some(last) = elements.last_mut() {
+            last.1 = inner_end;
+            last.2 = line_count(&content[last.0..inner_end]);
+        }
+    }
+    (elements, root_close)
 }
 
+/// 把片段里「标签结束 + 空白 + 下一个标签」的间隙规范成一个换行（与旧版 `re.sub(r">\s*<", ">\\n<")` 目的相同），
+/// 但按节点扫描：属性值、CDATA、注释、处理指令里的 `>` `<` 原样保留。
+/// 旧实现在这里把 `<` 写了两遍（`">\n<"` 之后索引仍停在 `<`），产出 `<<` 让下游解析失败。
 fn replace_tag_gaps(fragment: &str) -> String {
-    let bytes = fragment.as_bytes();
-    let mut result = String::with_capacity(fragment.len());
+    let mut result = String::with_capacity(fragment.len() + 16);
     let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'>' {
-            let mut look = index + 1;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
+    while index < fragment.len() {
+        if fragment[index..].starts_with('<') {
+            let Some(end) = xml_markup_end(fragment, index) else {
+                result.push_str(&fragment[index..]);
+                break;
+            };
+            result.push_str(&fragment[index..end]);
+            index = end;
+            if let Some(look) = skip_whitespace(fragment, index) {
+                if fragment.as_bytes()[look] == b'<' {
+                    result.push('\n');
+                    index = look;
+                } else if look != index {
+                    // 标签后面是非空白文本：原样保留这段空白
+                    result.push_str(&fragment[index..look]);
+                    index = look;
+                }
+            } else {
+                result.push_str(&fragment[index..]);
+                break;
             }
-            if look < bytes.len() && bytes[look] == b'<' {
-                result.push_str(">\n<");
-                index = look;
-                continue;
-            }
+            continue;
         }
         let char_len = fragment[index..].chars().next().map(|value| value.len_utf8()).unwrap_or(1);
         result.push_str(&fragment[index..index + char_len]);
         index += char_len;
     }
     result
+}
+
+/// 片段开头若是「纯空白 + 下一个标签」，去掉这段空白：拼装子文件时每个元素之间本来就有一个换行。
+/// 开头是非空白文本（根下的混合内容）时原样保留。
+fn strip_formatting_gap(fragment: &str) -> &str {
+    match fragment.find('<') {
+        Some(position) if fragment[..position].trim().is_empty() => &fragment[position..],
+        _ => fragment,
+    }
 }
 
 fn split_large_xml(path: &Path, output_dir: &Path, logs: &mut Vec<String>, max_lines: usize, min_lines: usize) -> (Vec<String>, Option<String>) {
@@ -1062,41 +1173,76 @@ fn split_large_xml(path: &Path, output_dir: &Path, logs: &mut Vec<String>, max_l
     if content.starts_with('\u{feff}') {
         content = content.trim_start_matches('\u{feff}').to_string();
     }
-    let (declaration, declaration_end) = if content.starts_with("<?xml") {
-        match content.find("?>") {
-            Some(index) => {
-                let original = &content[..index + 2];
-                let replaced = Regex::new(r#"(?i)encoding\s*=\s*["'][^"']+["']"#)
-                    .unwrap()
-                    .replace(original, "encoding=\"utf-8\"")
-                    .to_string();
-                (replaced, index + 2)
-            }
-            None => ("<?xml version=\"1.0\" encoding=\"utf-8\"?>".to_string(), 0),
-        }
+    let body_start = content.len() - content.trim_start().len();
+    let default_declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>".to_string();
+    let (declaration, prolog_start) = if content[body_start..].starts_with("<?xml") {
+        let Some(close) = content[body_start..].find("?>") else {
+            return (Vec::new(), Some("XML 声明没有闭合（缺少 ?>）".into()));
+        };
+        let declaration_end = body_start + close + 2;
+        let replaced = Regex::new(r#"(?i)encoding\s*=\s*["'][^"']+["']"#)
+            .unwrap()
+            .replace(&content[body_start..declaration_end], "encoding=\"utf-8\"")
+            .to_string();
+        (replaced, declaration_end)
     } else {
-        ("<?xml version=\"1.0\" encoding=\"utf-8\"?>".to_string(), 0)
+        (default_declaration, body_start)
     };
-    let mut root_start = declaration_end;
-    while root_start < content.len() && content.as_bytes()[root_start].is_ascii_whitespace() {
-        root_start += 1;
+    // 声明和根元素之间的序言（DOCTYPE、注释、处理指令）原样保留，每个子文件都带上；
+    // 旧实现把第一个 `<` 当成根开标签，遇到 <!DOCTYPE> 或 <?xml-stylesheet?> 就整体失败。
+    let mut root_start = prolog_start;
+    loop {
+        let Some(cursor) = skip_whitespace(&content, root_start) else {
+            return (Vec::new(), Some("无法找到根元素".into()));
+        };
+        let rest = &content[cursor..];
+        let closer = if rest.starts_with("<!--") {
+            Some("-->")
+        } else if rest.starts_with("<?") {
+            Some("?>")
+        } else {
+            None
+        };
+        if let Some(closer) = closer {
+            let Some(offset) = rest.find(closer) else {
+                let what = if closer == "-->" { "注释" } else { "处理指令" };
+                return (Vec::new(), Some(format!("根元素之前的{what}没有闭合")));
+            };
+            root_start = cursor + offset + closer.len();
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let Some(end) = xml_declaration_end(&content, cursor) else {
+                return (Vec::new(), Some("根元素之前的 <!…> 声明（DOCTYPE 等）没有闭合".into()));
+            };
+            root_start = end;
+            continue;
+        }
+        root_start = cursor;
+        break;
     }
-    if root_start >= content.len() || content.as_bytes()[root_start] != b'<' {
-        return (Vec::new(), Some("无法找到根元素".into()));
-    }
+    let prolog = content[prolog_start..root_start].trim().to_string();
     let root_open_end = xml_tag_end(&content, root_start, content.len());
     let root_open_tag = &content[root_start..root_open_end];
     let root_name = xml_tag_name(root_open_tag);
-    if root_name.is_empty() {
+    if root_name.is_empty() || root_name.starts_with('!') || root_name.starts_with('?') {
         return (Vec::new(), Some("无法解析根标签名".into()));
     }
-    let root_close_tag = format!("</{root_name}>");
-    let Some(root_close_pos) = content.rfind(&root_close_tag) else {
+    // 根闭标签和一级子元素在同一次扫描里确定（见 top_level_elements）
+    let (mut elements, root_close) = top_level_elements(&content, root_open_end, content.len(), &root_name);
+    let Some((root_close_pos, root_close_end)) = root_close else {
         return (Vec::new(), Some("无法找到根闭标签".into()));
     };
-    let elements = top_level_elements(&content, root_open_end, root_close_pos);
+    let root_close_tag = content[root_close_pos..root_close_end].trim().to_string();
+    // 根闭标签之后的内容（尾随注释、处理指令）也带到每个子文件
+    let epilog = content[root_close_end..].trim().to_string();
     if elements.is_empty() {
         return (Vec::new(), Some("未找到一级子元素".into()));
+    }
+    // 根闭标签之前的纯空白不属于任何子元素：去掉，最后一个子文件才不会多出一个空行（与旧产物字节一致）
+    if let Some(last) = elements.last_mut() {
+        let fragment = &content[last.0..last.1];
+        last.1 -= fragment.len() - fragment.trim_end().len();
     }
     let total_lines: usize = elements.iter().map(|(_, _, lines)| *lines).sum();
     logs.push(format!("共 {} 个一级子元素，预计约 {} 行", elements.len(), total_lines));
@@ -1125,16 +1271,25 @@ fn split_large_xml(path: &Path, output_dir: &Path, logs: &mut Vec<String>, max_l
         let mut output = String::new();
         output.push_str(&declaration);
         output.push('\n');
+        if !prolog.is_empty() {
+            output.push_str(&prolog);
+            output.push('\n');
+        }
         output.push_str(root_open_tag);
         output.push('\n');
         for (start, end) in chunk {
-            output.push_str(&replace_tag_gaps(&content[*start..*end]));
+            output.push_str(strip_formatting_gap(&replace_tag_gaps(&content[*start..*end])));
             output.push('\n');
         }
         output.push_str(&root_close_tag);
         output.push('\n');
-        if let Err(error) = fs::write(&target, output) {
-            return (split_files, Some(format!("写入子文件失败：{error}")));
+        if !epilog.is_empty() {
+            output.push_str(&epilog);
+            output.push('\n');
+        }
+        if let Err(error) = fs::write(&target, &output) {
+            let written = split_files.len();
+            return (split_files, Some(format!("写入子文件失败：{error}（已生成 {written} 个子文件，在 {}）", output_dir.display())));
         }
         split_files.push(target.to_string_lossy().to_string());
         logs.push(format!("已生成：{}", target.file_name().and_then(|value| value.to_str()).unwrap_or("")));
@@ -1144,12 +1299,36 @@ fn split_large_xml(path: &Path, output_dir: &Path, logs: &mut Vec<String>, max_l
 
 struct XmlRun {
     results: Vec<AppResult<Value>>,
+    /// 每个输入文件自己的日志；失败时也保留，批量模式的失败条目要带上
+    logs: Vec<Vec<String>>,
     folders: Vec<Value>,
+}
+
+/// 目录已存在时在名字后加 _2、_3…：拆分目录按秒级时间戳命名，同一秒重跑不能落进旧目录
+/// （旧目录里编号更大的 part 会残留，被下游一起导入）。
+fn unique_dir(candidate: PathBuf) -> PathBuf {
+    let mut target = candidate.clone();
+    let mut suffix = 1usize;
+    while target.exists() {
+        suffix += 1;
+        let name = format!("{}_{suffix}", candidate.file_name().and_then(|value| value.to_str()).unwrap_or("out"));
+        target = candidate.with_file_name(name);
+    }
+    target
+}
+
+fn xml_split_error(message: String) -> AppError {
+    AppError { code: "XML_SPLIT_FAILED", message, exit_code: 2 }
+}
+
+fn xml_convert_error(message: String) -> AppError {
+    AppError { code: "XML_CONVERT_FAILED", message, exit_code: 2 }
 }
 
 fn xml_many(paths: &[PathBuf]) -> XmlRun {
     let multi = paths.len() > 1;
     let mut slots: Vec<Option<AppResult<Value>>> = paths.iter().map(|_| None).collect();
+    let mut slot_logs: Vec<Vec<String>> = vec![Vec::new(); paths.len()];
     let mut folders: Vec<Value> = Vec::new();
     let mut folder_order: Vec<PathBuf> = Vec::new();
     let mut groups: HashMap<PathBuf, Vec<usize>> = HashMap::new();
@@ -1207,17 +1386,25 @@ fn xml_many(paths: &[PathBuf]) -> XmlRun {
         }
         let mut converted_folder: Option<PathBuf> = None;
         let mut conversion_lines: HashMap<String, String> = HashMap::new();
+        let mut converted_paths: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut conversion_errors: HashMap<PathBuf, String> = HashMap::new();
         let mut converted_error: Option<String> = None;
         if !non_utf8.is_empty() {
-            let target_folder = folder.join(format!("UTF8转换_{ts}"));
+            let target_folder = unique_dir(folder.join(format!("UTF8转换_{ts}")));
             match fs::create_dir_all(&target_folder) {
                 Ok(_) => {
                     for path in &xml_files {
                         let target = target_folder.join(path.file_name().unwrap_or_default());
                         let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
                         let line = match convert_xml_to_utf8(path, &target) {
-                            Ok(encoding) => format!("转换 {name}：成功（{encoding}）"),
-                            Err(error) => format!("转换 {name}：失败：{error}"),
+                            Ok(encoding) => {
+                                converted_paths.insert(path.clone(), target.clone());
+                                format!("转换 {name}：成功（{encoding}）")
+                            }
+                            Err(error) => {
+                                conversion_errors.insert(path.clone(), error.clone());
+                                format!("转换 {name}：失败：{error}")
+                            }
                         };
                         folder_logs.push(line.clone());
                         conversion_lines.insert(name.to_string(), line);
@@ -1237,31 +1424,34 @@ fn xml_many(paths: &[PathBuf]) -> XmlRun {
             "converted_folder": converted_folder.as_ref().map(|path| path.to_string_lossy().to_string()),
             "logs": folder_logs
         }));
+        let mut split_root: Option<PathBuf> = None;
         for index in indices {
-            if let Some(message) = &converted_error {
-                slots[*index] = Some(Err(AppError::input(message.clone())));
-                continue;
-            }
             let source = &paths[*index];
             let file_name = source.file_name().and_then(|value| value.to_str()).unwrap_or("");
-            let file_to_split = match &converted_folder {
-                Some(target_folder) => target_folder.join(source.file_name().unwrap_or_default()),
-                None => source.clone(),
-            };
             let mut file_logs = vec![format!("文件：{file_name}")];
+            if let Some(message) = &converted_error {
+                slots[*index] = Some(Err(AppError::input(message.clone())));
+                slot_logs[*index] = file_logs;
+                continue;
+            }
             if converted_folder.is_some() {
                 if let Some(line) = conversion_lines.get(file_name) {
                     file_logs.push(line.clone());
                 }
+                // 转码失败的文件在转换目录里没有副本：必须报错，不能当成「无需拆分」
+                if let Some(error) = conversion_errors.get(source) {
+                    slots[*index] = Some(Err(xml_convert_error(format!("{file_name} 转码失败：{error}"))));
+                    slot_logs[*index] = file_logs;
+                    continue;
+                }
             }
+            let file_to_split = converted_paths.get(source).cloned().unwrap_or_else(|| source.clone());
             let size = match fs::metadata(&file_to_split) {
                 Ok(metadata) => metadata.len(),
                 Err(error) => {
-                    if multi {
-                        slots[*index] = Some(Err(AppError::input(format!("读取文件失败：{error}"))));
-                        continue;
-                    }
-                    0
+                    slots[*index] = Some(Err(AppError::input(format!("读取文件 {file_name} 失败：{error}"))));
+                    slot_logs[*index] = file_logs;
+                    continue;
                 }
             };
             let mut split_folder: Option<PathBuf> = None;
@@ -1269,19 +1459,24 @@ fn xml_many(paths: &[PathBuf]) -> XmlRun {
             let mut copied_files = Vec::new();
             if size > threshold_mb * 1024 * 1024 {
                 let base_folder = converted_folder.clone().unwrap_or_else(|| folder.clone());
-                let split_root = base_folder.join(format!("拆分_{ts}"));
+                // 同一目录的多个文件共用一个拆分目录：只取一次唯一名字（不能落进上一轮的旧目录），各文件在它下面建子目录
+                let root = &*split_root.get_or_insert_with(|| unique_dir(base_folder.join(format!("拆分_{ts}"))));
                 let target_folder = if multi {
-                    split_root.join(source.file_stem().and_then(|value| value.to_str()).unwrap_or("split"))
+                    root.join(source.file_stem().and_then(|value| value.to_str()).unwrap_or("split"))
                 } else {
-                    split_root
+                    root.clone()
                 };
                 if let Err(error) = fs::create_dir_all(&target_folder) {
                     slots[*index] = Some(Err(AppError::input(format!("创建拆分目录失败：{error}"))));
+                    slot_logs[*index] = file_logs;
                     continue;
                 }
                 let (files, error) = split_large_xml(&file_to_split, &target_folder, &mut file_logs, max_lines, min_lines);
                 if let Some(error) = error {
                     file_logs.push(format!("拆分失败：{error}"));
+                    slots[*index] = Some(Err(xml_split_error(format!("拆分 {file_name} 失败：{error}"))));
+                    slot_logs[*index] = file_logs;
+                    continue;
                 }
                 split_files = files;
                 if !split_files.is_empty() {
@@ -1301,10 +1496,20 @@ fn xml_many(paths: &[PathBuf]) -> XmlRun {
                         }
                     }
                 }
-                split_folder = Some(target_folder);
+                if split_files.is_empty() {
+                    // 体积过了阈值但行数没到拆分线：不留空目录，按「无需拆分」汇报
+                    let _ = fs::remove_dir(&target_folder);
+                    if multi {
+                        let _ = fs::remove_dir(&root);
+                    }
+                    file_logs.push("未超过拆分阈值（行数），无需拆分".into());
+                } else {
+                    split_folder = Some(target_folder);
+                }
             } else {
                 file_logs.push(format!("{:.1}MB，未超过 {threshold_mb}MB，无需拆分", size as f64 / 1024.0 / 1024.0));
             }
+            slot_logs[*index] = file_logs.clone();
             slots[*index] = Some(Ok(json!({
                 "ok": true,
                 "action": "xml",
@@ -1320,6 +1525,7 @@ fn xml_many(paths: &[PathBuf]) -> XmlRun {
     }
     XmlRun {
         results: slots.into_iter().map(|slot| slot.unwrap_or_else(|| Err(AppError::internal("XML 未处理")))).collect(),
+        logs: slot_logs,
         folders,
     }
 }
@@ -1351,6 +1557,157 @@ fn command_xml(args: &[String]) -> AppResult<Value> {
         object.insert("logs".into(), Value::Array(merged));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod xml_split_tests {
+    use super::*;
+
+    #[test]
+    fn tag_gaps_are_normalized_without_duplicating_the_next_tag() {
+        // 与旧版 `>\s*<` → `>\n<` 一致：没有空白的 `><` 也算一个间隙
+        assert_eq!(replace_tag_gaps("<a><b/></a>"), "<a>\n<b/>\n</a>");
+        assert_eq!(replace_tag_gaps("<a>  <b/></a>"), "<a>\n<b/>\n</a>");
+        assert_eq!(replace_tag_gaps("<a>\n\t<b> </b>\u{3000}<c/></a>"), "<a>\n<b>\n</b>\n<c/>\n</a>");
+        assert_eq!(replace_tag_gaps("<a> x</a>"), "<a> x</a>");
+    }
+
+    #[test]
+    fn tag_gaps_leave_markup_and_attribute_values_alone() {
+        assert_eq!(replace_tag_gaps("<a attr=\" > < \">"), "<a attr=\" > < \">");
+        assert_eq!(replace_tag_gaps("<a><![CDATA[ > < ]]></a>"), "<a>\n<![CDATA[ > < ]]>\n</a>");
+        assert_eq!(replace_tag_gaps("<a><!-- > < --></a>"), "<a>\n<!-- > < -->\n</a>");
+        assert_eq!(replace_tag_gaps("<a><?pi > < ?></a>"), "<a>\n<?pi > < ?>\n</a>");
+        assert_eq!(replace_tag_gaps("<a x=\"1\"  y=\"2\"/>"), "<a x=\"1\"  y=\"2\"/>");
+        assert_eq!(replace_tag_gaps("<a>x > y</a>"), "<a>x > y</a>");
+        // 没闭合的节点：剩下的原样保留
+        assert_eq!(replace_tag_gaps("<a><b"), "<a>\n<b");
+        assert_eq!(replace_tag_gaps("<a><!-- 没闭合"), "<a>\n<!-- 没闭合");
+        assert_eq!(replace_tag_gaps("<a attr=\"x"), "<a attr=\"x");
+    }
+
+    #[test]
+    fn closing_tag_names_match_their_opening_tags() {
+        assert_eq!(xml_tag_name("<c>"), "c");
+        assert_eq!(xml_tag_name("</c>"), "c");
+        assert_eq!(xml_tag_name("</c >"), "c");
+        assert_eq!(xml_tag_name("<ns:c id=\"1\">"), "ns:c");
+    }
+
+    #[test]
+    fn top_level_ranges_are_contiguous_and_keep_interleaved_nodes() {
+        let content = "<root><a/><pi/><?pi x?><!-- c --><b><c></c></b>text<d/></root>";
+        let inner_start = "<root>".len();
+        let inner_end = content.len() - "</root>".len();
+        let (elements, root_close) = top_level_elements(content, inner_start, content.len(), "root");
+        assert_eq!(root_close, Some((inner_end, content.len())), "根闭标签应是一级子元素全部闭合后的第一个 </root>");
+        assert_eq!(elements.len(), 4, "{elements:?}");
+        assert_eq!(elements[0].0, inner_start);
+        assert_eq!(elements[3].1, inner_end);
+        for pair in elements.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "范围必须首尾相接");
+        }
+        let joined: String = elements.iter().map(|(start, end, _)| &content[*start..*end]).collect();
+        assert_eq!(joined, &content[inner_start..inner_end]);
+        assert!(content[elements[2].0..elements[2].1].contains("<?pi x?>"));
+        assert!(content[elements[3].0..elements[3].1].contains("text<d/>"));
+    }
+
+    #[test]
+    fn root_close_tag_is_found_after_comments_and_prefixed_names() {
+        let content = "<root><a/><!-- </root> --><root2/></root >";
+        let (_, root_close) = top_level_elements(content, "<root>".len(), content.len(), "root");
+        let (position, end) = root_close.unwrap();
+        assert_eq!(&content[position..end], "</root >");
+        // 内部子集里的 `>`（含引号里的）不算结束；内部子集没闭合时找不到结束位置
+        assert_eq!(xml_declaration_end("<!DOCTYPE a [ <!ENTITY e \"x>y\"> ]><a/>", 0), Some(34));
+        assert_eq!(xml_declaration_end("<!DOCTYPE a [ <!ENTITY e \"x>y\">", 0), None);
+        assert_eq!(xml_declaration_end("<!DOCTYPE a [ <root/>", 0), None);
+    }
+
+    #[test]
+    fn root_close_ignores_same_text_in_trailing_comment_and_nested_same_name() {
+        // 根元素之后的尾注释、处理指令里写了 `</root>`：不能把它当成根闭标签
+        let content = "<root><a/></root>\n<!-- </root> -->\n<?x </root> ?>";
+        let (elements, root_close) = top_level_elements(content, "<root>".len(), content.len(), "root");
+        let (position, end) = root_close.unwrap();
+        assert_eq!(&content[position..end], "</root>");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].1, position, "最后一个子元素到真正的根闭标签为止");
+        // 同名嵌套：外层的 </root> 才是根闭标签
+        let nested = "<root><root>1</root><b/></root>";
+        let (elements, root_close) = top_level_elements(nested, "<root>".len(), nested.len(), "root");
+        assert_eq!(root_close, Some((nested.len() - "</root>".len(), nested.len())));
+        assert_eq!(elements.len(), 2);
+        // 根闭标签缺失时返回 None（调用方据此报错，而不是把后面的内容并进子文件）
+        let unclosed = "<root><a/></root2>";
+        assert_eq!(top_level_elements(unclosed, "<root>".len(), unclosed.len(), "root").1, None);
+    }
+
+    #[test]
+    fn split_keeps_real_root_close_when_epilog_comment_repeats_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xml");
+        let content = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<book>\n<a>1</a>\n<b>2</b>\n<c>3</c>\n</book>\n<!-- 导出结束 </book> -->\n";
+        fs::write(&path, content).unwrap();
+        let mut logs = Vec::new();
+        let (files, error) = split_large_xml(&path, dir.path(), &mut logs, 2, 1);
+        assert!(error.is_none(), "{error:?} {logs:?}");
+        assert!(files.len() >= 2, "{logs:?}");
+        let parts: Vec<String> = files.iter().map(|file| fs::read_to_string(file).unwrap()).collect();
+        for part in &parts {
+            // 真正的根闭标签只有一个，后面紧跟的尾注释里再出现 </book> 不算
+            assert_eq!(part.matches("</book>").count(), 2, "应当只有真正的根闭标签和尾注释里各一个：\n{part}");
+            assert!(part.ends_with("</book>\n<!-- 导出结束 </book> -->\n"), "{part}");
+            assert!(!part.contains("</book>\n<!-- 导出结束 </book> -->\n</book>"), "尾注释被当成了根内容：\n{part}");
+        }
+        assert!(parts.last().unwrap().contains("<c>3</c>\n</book>"), "{}", parts.last().unwrap());
+    }
+
+    #[test]
+    fn split_keeps_prolog_epilog_and_interleaved_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xml");
+        let content = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE book [ <!ENTITY e \"x>y\"> ]>\n<?xml-stylesheet href=\"a.css\"?>\n<book>\n<a>1</a>\n<?render hint?>\n<b>2</b>\n<!-- mid -->\n<c>3</c>\n</book>\n<!-- end -->\n";
+        fs::write(&path, content).unwrap();
+        let mut logs = Vec::new();
+        let (files, error) = split_large_xml(&path, dir.path(), &mut logs, 3, 1);
+        assert!(error.is_none(), "{error:?} {logs:?}");
+        assert!(files.len() >= 2, "{logs:?}");
+        let parts: Vec<String> = files.iter().map(|file| fs::read_to_string(file).unwrap()).collect();
+        for part in &parts {
+            assert!(part.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE book [ <!ENTITY e \"x>y\"> ]>\n<?xml-stylesheet href=\"a.css\"?>\n<book>\n"), "{part}");
+            assert!(part.ends_with("</book>\n<!-- end -->\n"), "{part}");
+            assert!(!part.contains("<<"), "{part}");
+        }
+        let joined = parts.concat();
+        for needle in ["<a>1</a>", "<?render hint?>", "<b>2</b>", "<!-- mid -->", "<c>3</c>"] {
+            assert!(joined.contains(needle), "缺少 {needle}:\n{joined}");
+        }
+    }
+
+    #[test]
+    fn split_reports_failures_instead_of_returning_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [("a.xml", "<root><a/></root2>"), ("b.xml", "<root>"), ("c.xml", "<?xml version=\"1.0\"?> <root/>"), ("d.xml", "<!DOCTYPE a [ <root/>")] {
+            let path = dir.path().join(name);
+            fs::write(&path, content).unwrap();
+            let mut logs = Vec::new();
+            let (files, error) = split_large_xml(&path, dir.path(), &mut logs, 10, 1);
+            assert!(files.is_empty(), "{name}");
+            assert!(error.is_some(), "{name} 应当报错");
+        }
+    }
+
+    #[test]
+    fn unique_dir_never_reuses_an_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = unique_dir(dir.path().join("拆分_20261221_105427"));
+        fs::create_dir_all(&first).unwrap();
+        let second = unique_dir(dir.path().join("拆分_20261221_105427"));
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with("拆分_20261221_105427_2"), "{}", second.display());
+    }
 }
 
 fn batch_type_of(path: &str) -> Option<&'static str> {
@@ -1422,10 +1779,15 @@ fn command_batch(args: &[String]) -> AppResult<Value> {
         "xml" => {
             let run = xml_many(&sources);
             folders = Some(run.folders);
-            for (source, outcome) in sources.iter().zip(run.results.into_iter()) {
+            for ((source, outcome), file_logs) in sources.iter().zip(run.results.into_iter()).zip(run.logs.into_iter()) {
                 match outcome {
                     Ok(value) => results.push(json!({"path": source.to_string_lossy(), "ok": true, "result": value})),
-                    Err(error) => results.push(batch_entry_error(source, error, &mut logs)),
+                    Err(error) => {
+                        // 失败条目带上这个文件自己的日志（转码结果、拆分失败原因），桌面端按条目展示
+                        let mut entry = batch_entry_error(source, error, &mut logs);
+                        entry["logs"] = json!(file_logs);
+                        results.push(entry);
+                    }
                 }
             }
         }
@@ -1588,32 +1950,241 @@ fn header_summary(row: &Value) -> Value {
     })
 }
 
+fn restore_moves(files: &[Value], db: &str, data_dir: &str, log_dir: &str) -> Vec<Value> {
+    let safe_db = db.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
+    let normalize_dir = |value: &str| -> String {
+        let text = value.trim().replace('/', "\\");
+        if text.chars().count() > 3 { text.trim_end_matches('\\').to_string() } else { text }
+    };
+    let mut data_folder = normalize_dir(data_dir);
+    let mut log_folder = normalize_dir(log_dir);
+    if data_folder.is_empty() {
+        data_folder = "<目录>".to_string();
+    }
+    if log_folder.is_empty() {
+        log_folder = data_folder.clone();
+    }
+    let join = |folder: &str, name: &str| -> String {
+        if folder.ends_with('\\') { format!("{folder}{name}") } else { format!("{folder}\\{name}") }
+    };
+    let mut used: HashSet<String> = HashSet::new();
+    let mut data_count = 0usize;
+    let mut log_count = 0usize;
+    let mut moves: Vec<Value> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
+        if logical.is_empty() {
+            continue;
+        }
+        let type_value = file.get("Type").cloned().unwrap_or(Value::Null);
+        let raw_type = type_value.as_str().unwrap_or("").trim();
+        let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("").replace('/', "\\");
+        let base_name = physical.rsplit('\\').next().unwrap_or("");
+        enum Kind { Data, Log, Other }
+        let kind = if raw_type.eq_ignore_ascii_case("D") {
+            Kind::Data
+        } else if raw_type.eq_ignore_ascii_case("L") {
+            Kind::Log
+        } else if raw_type.is_empty() {
+            if base_name.to_ascii_lowercase().ends_with(".ldf") { Kind::Log } else { Kind::Data }
+        } else {
+            Kind::Other
+        };
+        let (folder, file_name) = match kind {
+            Kind::Data => {
+                data_count += 1;
+                let name = if data_count == 1 { format!("{safe_db}.mdf") } else { format!("{safe_db}_{data_count}.ndf") };
+                (data_folder.as_str(), name)
+            }
+            Kind::Log => {
+                log_count += 1;
+                let name = if log_count == 1 { format!("{safe_db}_log.ldf") } else { format!("{safe_db}_log_{log_count}.ldf") };
+                (log_folder.as_str(), name)
+            }
+            Kind::Other => {
+                let name = if base_name.is_empty() { format!("{safe_db}_file_{}", index + 1) } else { format!("{safe_db}_{base_name}") };
+                (data_folder.as_str(), name)
+            }
+        };
+        let mut target = join(folder, &file_name);
+        if used.contains(&norm_server_path(&target)) {
+            let (stem, ext) = split_file_ext(&file_name);
+            let mut serial = 2usize;
+            loop {
+                let candidate = join(folder, &format!("{stem}_{serial}{ext}"));
+                if !used.contains(&norm_server_path(&candidate)) {
+                    target = candidate;
+                    break;
+                }
+                serial += 1;
+            }
+        }
+        used.insert(norm_server_path(&target));
+        let size_mb = file.get("Size").and_then(|value| match value {
+            Value::String(text) => text.trim().parse::<f64>().ok(),
+            Value::Number(number) => number.as_f64(),
+            _ => None,
+        }).filter(|size| size.is_finite()).map(|size| (size / 1048576.0 * 10.0).round() / 10.0).and_then(serde_json::Number::from_f64).map(Value::Number).unwrap_or(Value::Null);
+        moves.push(json!({
+            "logical": logical,
+            "type": type_value,
+            "size_mb": size_mb,
+            "target": target
+        }));
+    }
+    moves
+}
+
+fn split_file_ext(file_name: &str) -> (&str, &str) {
+    match file_name.rfind('.') {
+        Some(index) if index > 0 && index + 1 < file_name.len() => (&file_name[..index], &file_name[index..]),
+        _ => (file_name, ""),
+    }
+}
+
+fn norm_server_path(value: &str) -> String {
+    let text = value.replace('/', "\\");
+    let mut prefix = String::new();
+    let mut root = false;
+    let mut rest: &str = text.as_str();
+    if let Some(unc) = text.strip_prefix("\\\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        prefix = format!("\\\\{server}");
+        if !share.is_empty() {
+            prefix.push('\\');
+            prefix.push_str(share);
+        }
+        rest = parts.next().unwrap_or("");
+        root = true;
+    } else if text.len() >= 2 && text.as_bytes()[1] == b':' {
+        prefix = text[..2].to_string();
+        rest = &text[2..];
+        root = rest.starts_with('\\');
+        rest = rest.trim_start_matches('\\');
+    } else if let Some(after) = text.strip_prefix('\\') {
+        root = true;
+        rest = after.trim_start_matches('\\');
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if let Some(last) = stack.last() {
+                if *last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !root {
+                stack.push("..");
+            }
+            continue;
+        }
+        stack.push(part);
+    }
+    let mut result = prefix;
+    if root && result.is_empty() {
+        result.push('\\');
+    } else if root && result.ends_with(':') {
+        result.push('\\');
+    }
+    for part in stack {
+        if !result.is_empty() && !result.ends_with('\\') {
+            result.push('\\');
+        }
+        result.push_str(part);
+    }
+    if result.is_empty() {
+        result.push('.');
+    }
+    result.to_lowercase().trim_end_matches('\\').to_string()
+}
+
+/// 备份的落点和旧库现有的文件一一对应（不多不少）才允许原地覆盖。只要求"旧库的文件都在备份里"不够：
+/// 旧库多出一个辅助文件时，原地 REPLACE 不会动它，却照样跳过了"先还原成临时库、成功后再替换"的保护，
+/// 原地还原中途失败，旧库就停在 RESTORING。多出来的情形一律走 staged。
+fn covers(files: &HashSet<String>, targets: &[String]) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    let wanted: HashSet<String> = targets.iter().map(|target| norm_server_path(target)).collect();
+    wanted == *files
+}
+
+fn split_server_path(target: &str) -> (String, String) {
+    let text = target.replace('/', "\\");
+    let Some(index) = text.rfind('\\') else { return (String::new(), text); };
+    let file = text[index + 1..].to_string();
+    let folder = if index == 0 { "\\".to_string() } else { text[..index].to_string() };
+    (folder, file)
+}
+
+fn move_aside(moves: &[Value], db: &str, avoid: &HashSet<String>) -> Vec<Value> {
+    let safe_db = db.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
+    let join = |folder: &str, name: &str| -> String {
+        if folder.is_empty() {
+            name.to_string()
+        } else if folder.ends_with('\\') {
+            format!("{folder}{name}")
+        } else {
+            format!("{folder}\\{name}")
+        }
+    };
+    let mut taken: HashSet<String> = avoid.clone();
+    for item in moves {
+        if let Some(target) = item.get("target").and_then(Value::as_str) {
+            taken.insert(norm_server_path(target));
+        }
+    }
+    let mut result = Vec::new();
+    for item in moves {
+        let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+        let mut updated = item.clone();
+        if avoid.contains(&norm_server_path(target)) {
+            let (folder, file_name) = split_server_path(target);
+            let (stem, ext) = split_file_ext(&file_name);
+            let mut candidate = join(&folder, &format!("{safe_db}_{file_name}"));
+            let mut serial = 2usize;
+            while taken.contains(&norm_server_path(&candidate)) {
+                candidate = join(&folder, &format!("{safe_db}_{stem}_{serial}{ext}"));
+                serial += 1;
+            }
+            taken.insert(norm_server_path(&candidate));
+            updated["target"] = Value::String(candidate);
+        }
+        result.push(updated);
+    }
+    result
+}
+
+fn move_pairs(moves: &[Value]) -> Vec<(String, String)> {
+    moves.iter().map(|item| {
+        (
+            item.get("logical").and_then(Value::as_str).unwrap_or("").to_string(),
+            item.get("target").and_then(Value::as_str).unwrap_or("").to_string(),
+        )
+    }).collect()
+}
+
 fn restore_script(path: &Path, files: &[Value], database: &str, data_dir: &str, log_dir: &str, file_position: Option<i64>) -> String {
     let disk = format!("DISK = {}", tsql_literal(&path.to_string_lossy()));
-    let safe_db = database.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
+    let moves = restore_moves(files, database, data_dir, log_dir);
     let mut options: Vec<String> = Vec::new();
     if let Some(position) = file_position {
         options.push(format!("FILE = {position}"));
     }
-    for file in files {
-        let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
-        let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
-        if logical.is_empty() {
-            continue;
-        }
-        let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
-        let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf") || logical.to_ascii_lowercase().contains("log");
-        let directory = if is_log { log_dir } else { data_dir };
-        let target = if directory.trim().is_empty() {
-            physical.to_string()
-        } else {
-            format!("{}\\{}{}", directory.trim_end_matches(['\\', '/']), safe_db, if is_log { "_log.ldf" } else { ".mdf" })
-        };
+    for (logical, target) in move_pairs(&moves) {
         options.push(format!("MOVE N'{}' TO N'{}'", logical.replace('\'', "''"), target.replace('\'', "''")));
     }
     options.push("REPLACE, STATS = 10;".to_string());
     let mut lines = vec![
         format!("-- 还原脚本（路径按 SQL Server 服务端解析）：{database}"),
+        "-- 注意：这是人工执行用的原地覆盖脚本（WITH REPLACE 直接改写现有文件）。工具自己执行同名库覆盖时，".to_string(),
+        "-- 默认先还原成临时库、成功后再替换旧库，中途失败旧库完好；照此脚本手工执行没有这层保护。".to_string(),
         format!("RESTORE DATABASE [{}]", database.replace(']', "]]")),
         format!("FROM {disk}"),
         "WITH".to_string(),
@@ -1719,11 +2290,17 @@ fn command_header(args: &[String]) -> AppResult<Value> {
         if let Some(target) = arg_value(args, "--script-out") {
             if !target.trim().is_empty() {
                 let target = PathBuf::from(&target);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|error| AppError::input(format!("创建脚本目录失败：{error}")))?;
+                let written = (|| -> Result<(), String> {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).map_err(|error| format!("创建脚本目录失败：{error}"))?;
+                    }
+                    fs::write(&target, format!("\u{feff}{script}")).map_err(|error| format!("写入脚本失败：{error}"))?;
+                    Ok(())
+                })();
+                match written {
+                    Ok(()) => result["script"] = Value::String(target.to_string_lossy().to_string()),
+                    Err(reason) => result["script_error"] = Value::String(reason),
                 }
-                fs::write(&target, format!("\u{feff}{script}")).map_err(|error| AppError::input(format!("写入脚本失败：{error}")))?;
-                result["script"] = Value::String(target.to_string_lossy().to_string());
             }
         }
     }
@@ -1844,12 +2421,14 @@ fn run_tool(program: &Path, args: &[String], password: &str) -> Result<(i32, Str
         .output()
         .map_err(|error| format!("无法启动 {}：{error}", program.display()))?;
     let decode = |raw: &[u8]| {
-        let text = String::from_utf8_lossy(raw).to_string();
-        if text.contains('\u{fffd}') {
-            encoding_rs::GBK.decode(raw).0.into_owned()
-        } else {
-            text
+        // 先严格按 UTF-8 解码，失败再严格按 GBK（中文 Windows 上 psql 的本地化消息是 GBK），都不行按 UTF-8 有损解码。
+        if let Ok(text) = std::str::from_utf8(raw) {
+            return text.to_string();
         }
+        if let Some(text) = encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(raw) {
+            return text.into_owned();
+        }
+        String::from_utf8_lossy(raw).into_owned()
     };
     Ok((output.status.code().unwrap_or(1), decode(&output.stdout), decode(&output.stderr)))
 }
@@ -1892,6 +2471,38 @@ fn pg_database_name(value: &str) -> Result<String, String> {
         return Err("数据库名含 = 或看起来像连接串".into());
     }
     Ok(name.to_string())
+}
+
+/// 把 psql / pg_restore 的报错翻译成中文可操作提示（移植旧版 Python `_pg_failure`）。
+/// 认证阶段的报错由服务器按自身语言给出（中文 Windows 上是中文），中英文关键字都认；
+/// 都没命中时按 psql 退出码归类（2 = 连不上，3 = SQL 出错）。
+fn pg_failure(text: &str, host: &str, port: u16, user: &str, exit_code: u8) -> AppError {
+    let text = {
+        let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if joined.is_empty() { "（没有错误输出）".to_string() } else { joined }
+    };
+    let low = text.to_lowercase();
+    let target = format!("{host}:{port}");
+    let fail = |code: &'static str, message: String| AppError { code, message, exit_code: 2 };
+    if text.contains("no password supplied") || text.contains("没有提供口令") {
+        return fail("PG_PASSWORD_REQUIRED", format!("连接 {target} 需要密码，但没有提供：命令行用 --password-env（或环境变量 PGPASSWORD），图形界面会弹窗询问。"));
+    }
+    if text.contains("pg_hba.conf") {
+        return fail("PG_CONNECT_DENIED", format!("{target} 的 pg_hba.conf 不允许用户 {user} 从本机连接：\n{text}"));
+    }
+    if ["password authentication failed", "authentication failed", "认证失败", "验证失败"].iter().any(|key| text.contains(key)) {
+        return fail("PG_AUTH_FAILED", format!("用户 {user} 连接 {target} 失败：密码错误，或该用户不存在。\n{text}"));
+    }
+    if exit_code == 2 || ["could not connect", "connection refused", "connection timed out", "timeout expired", "无法连接", "拒绝连接"].iter().any(|key| low.contains(key)) {
+        return fail("PG_CONNECT_FAILED", format!("无法连接 {target}：请确认 PostgreSQL 服务已启动、端口正确。\n{text}"));
+    }
+    if ["permission denied", "权限被拒绝", "权限不够"].iter().any(|key| text.contains(key)) {
+        return fail("PG_PERMISSION_DENIED", format!("用户 {user} 权限不足（建库需要 CREATEDB 权限）：\n{text}"));
+    }
+    if (text.contains("does not exist") && text.contains("database")) || (text.contains("数据库") && text.contains("不存在")) {
+        return fail("PG_DB_NOT_FOUND", format!("数据库不存在：{text}"));
+    }
+    AppError { code: "PG_QUERY_FAILED", message: format!("PostgreSQL 命令执行失败：{text}"), exit_code: 2 }
 }
 
 fn pg_archive_info(bin: &Path, path: &Path) -> Result<Value, String> {
@@ -1971,6 +2582,354 @@ fn pg_restore_command(_bin: &Path, host: &str, port: u16, user: &str, database: 
     }
     args.push(path.to_string_lossy().to_string());
     args
+}
+
+/// 解析 `--port`：必须是 1–65535 的整数（0、超范围、非数字都是输入错误）。
+fn parse_port(raw: &str) -> Result<u16, AppError> {
+    match raw.trim().parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(AppError::input(format!("PostgreSQL 端口不是数字：{raw}"))),
+    }
+}
+
+/// 解析 `--jobs`：必须是整数；≤1 按 1 处理（与旧版 Python `max(1, int(jobs or 1))` 一致）。
+fn parse_jobs(raw: &str) -> Result<u32, AppError> {
+    match raw.trim().parse::<i64>() {
+        Ok(value) => Ok(value.max(1).min(u32::MAX as i64) as u32),
+        Err(_) => Err(AppError::input(format!("并行数不是整数：{raw}"))),
+    }
+}
+
+/// 运行 psql 执行一条 SQL（不分类失败，返回退出码与输出）。
+fn pg_run_psql(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str, sql: &str) -> AppResult<(i32, String, String)> {
+    let args = psql_args(bin, host, port, user, database, sql);
+    run_tool(Path::new(&args[0]), &args[1..], password).map_err(|error| AppError { code: "PG_TOOLS_MISSING", message: error, exit_code: 2 })
+}
+
+/// 运行 psql 执行一条只返回值的 SQL；失败按 `pg_failure` 分类后返回错误。
+fn pg_sql(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str, sql: &str) -> AppResult<String> {
+    let (code, out, err) = pg_run_psql(bin, host, port, user, password, database, sql)?;
+    if code != 0 {
+        let text = if err.trim().is_empty() { out.as_str() } else { err.as_str() };
+        return Err(pg_failure(text, host, port, user, code.clamp(0, 255) as u8));
+    }
+    Ok(out.trim().to_string())
+}
+
+/// 失败后重新查一次同名库还在不在；查不到返回 `None`（没收到响应不等于没执行）。
+fn pg_database_present(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str) -> Option<bool> {
+    match pg_database_state(bin, host, port, user, password, database) {
+        Ok(state) => Some(state.is_some()),
+        Err(_) => None,
+    }
+}
+
+/// 临时库名：目标库名（UTF-8 按字节截到 63 - 后缀长度，不切坏汉字）+ `__restoring_` + 6 位十六进制随机数。
+fn pg_staging_name_with_suffix(database: &str, suffix: &str) -> String {
+    let suffix = format!("__restoring_{suffix}");
+    let max_bytes = 63usize.saturating_sub(suffix.len());
+    let mut end = database.len().min(max_bytes);
+    while end > 0 && !database.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &database[..end], suffix)
+}
+
+fn pg_random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_nanos()).unwrap_or(0);
+    hasher.write_u128(now);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("{:06x}", hasher.finish() & 0xffffff)
+}
+
+/// 在服务器上找一个不存在的临时库名（最多试 50 次；查询失败或都用不了就报错）。
+fn pg_staging_name(bin: &Path, host: &str, port: u16, user: &str, password: &str, database: &str) -> AppResult<String> {
+    for _ in 0..50 {
+        let name = pg_staging_name_with_suffix(database, &pg_random_suffix());
+        match pg_database_state(bin, host, port, user, password, &name) {
+            Ok(None) => return Ok(name),
+            Ok(Some(_)) => continue,
+            Err(error) => return Err(pg_failure(&error, host, port, user, 0)),
+        }
+    }
+    Err(AppError::internal("找不到可用的临时数据库名，已中止，没有改动任何数据库。"))
+}
+
+/// 服务器大版本号和版本串，如 (13, "13.4")。`WITH (FORCE)` 从 13 开始才有，删库前要先知道版本。
+fn pg_server_version(bin: &Path, host: &str, port: u16, user: &str, password: &str) -> AppResult<(u8, String)> {
+    let version_row = pg_sql(bin, host, port, user, password, "postgres", "SELECT current_setting('server_version'), current_setting('server_version_num')::int / 10000;")?;
+    let mut parts = version_row.splitn(2, '|');
+    let server_version = parts.next().unwrap_or("").trim().to_string();
+    let server_major = parts.next().and_then(|value| value.trim().parse::<u8>().ok()).unwrap_or_else(|| server_version.split('.').next().and_then(|value| value.trim().parse::<u8>().ok()).unwrap_or(0));
+    Ok((server_major, server_version))
+}
+
+fn pg_drop_line(database: &str, server_major: u8) -> String {
+    let quoted = pg_quote_ident(database);
+    if server_major >= 13 { format!("DROP DATABASE {quoted} WITH (FORCE);") } else { format!("DROP DATABASE {quoted};") }
+}
+
+/// 收掉半成品临时库；收不掉也不影响结论（旧库没动），所以不抛。
+fn pg_drop_staged(bin: &Path, host: &str, port: u16, user: &str, password: &str, staged: &str, server_major: u8) {
+    let _ = pg_run_psql(bin, host, port, user, password, "postgres", &pg_drop_line(staged, server_major));
+}
+
+/// 启动 pg_restore 之前的失败：空库已经建了，还原还没开始，什么都没导入。
+fn pg_launch_note(database: &str, target: &str, staged: bool) -> String {
+    if staged {
+        format!("原来的同名库 {database} 没有被改动；临时库 {target} 已经建好但还是空的，还原没有开始，确认后可以删除。解决下面的问题后重试即可。\n")
+    } else {
+        format!("空数据库 {database} 已经建好，但还原还没有开始（库里没有数据）：解决下面的问题后重试即可。\n")
+    }
+}
+
+/// 建库阶段失败时说明服务器现在的状态；`present` 是失败后重新查到的结果（查不到是 `None`）。
+fn pg_stage_note(stage: &str, database: &str, dropped: bool, present: Option<bool>) -> String {
+    if stage == "launch" {
+        let gone = if dropped { "原来的同名库已被删除，原数据已不在；" } else { "" };
+        return format!("{gone}空数据库 {database} 已经建好，但还原还没有开始（库里没有数据）：解决下面的问题后重试即可。\n");
+    }
+    let what = if stage == "drop" { "删除同名库" } else { "创建数据库" };
+    let gone = if stage == "drop" || !dropped { "" } else { "；原来的同名库已被删除，原数据已不在，请立即重试（或换库名重新出方案）" };
+    match present {
+        None => format!("{what} {database} 的命令失败，且连接已不可用，无法确认服务器上的实际结果（{database} 可能已被删除或可能已建了一个空库）{gone}：请重新连接后确认这个库是否还在，再决定是否重试。\n"),
+        Some(true) if stage == "drop" => format!("删除同名库 {database} 失败，原库仍在，数据未受影响。\n"),
+        Some(false) if stage == "drop" => format!("删除同名库 {database} 的命令报错，但数据库 {database} 已经不在了：原数据已丢失，请立即重试（或换库名重新出方案）。\n"),
+        Some(true) => format!("创建数据库 {database} 的命令报错，但服务器上已经有名为 {database} 的库：请先确认它是不是刚建的空库再重试。{gone}\n"),
+        Some(false) => format!("创建数据库 {database} 失败；目标库尚未创建，服务器上没有新增的库。{gone}\n"),
+    }
+}
+
+fn pg_restore_log_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".restore.log");
+    PathBuf::from(name)
+}
+
+fn pg_cmdline(argv: &[String]) -> String {
+    argv.iter().map(|item| if item.chars().any(char::is_whitespace) { format!("\"{item}\"") } else { item.clone() }).collect::<Vec<_>>().join(" ")
+}
+
+fn pg_write_log_header(path: &Path, argv: &[String]) -> std::io::Result<File> {
+    use std::io::Write;
+    let mut file = File::create(path)?;
+    file.write_all(format!("{}\n\n", pg_cmdline(argv)).as_bytes())?;
+    Ok(file)
+}
+
+/// 新库已经完整还原成 `staged` 并核对过：再核对一次同名库还是不是方案里的那一个，确认后才删除旧库、再把新库改成目标名。
+fn pg_swap_staged(
+    bin: &Path,
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+    staged: &str,
+    server_major: u8,
+    planned_oid: Option<u64>,
+) -> AppResult<()> {
+    let drop_line = pg_drop_line(database, server_major);
+    let finish = format!(
+        "通常是还有程序连着旧库：关闭那些连接后在 psql 里执行下面两行即可完成，不必重新还原：\n{drop_line}\nALTER DATABASE {} RENAME TO {};\n",
+        pg_quote_ident(staged), pg_quote_ident(database)
+    );
+    let current = match pg_database_state(bin, host, port, user, password, database) {
+        Ok(state) => state,
+        Err(error) => {
+            let failure = pg_failure(&error, host, port, user, 0);
+            let first_line: String = failure.message.lines().next().unwrap_or("").chars().take(200).collect();
+            let detail = if first_line.is_empty() { failure.code.to_string() } else { first_line };
+            return Err(AppError {
+                code: failure.code,
+                message: format!(
+                    "备份已完整还原并通过核对（临时库 {staged}），但删除旧库 {database} 之前没能确认同名库现在是不是方案里的那一个（{detail}）：旧库和新库都没有被改动，没有数据丢失。\n重新连接后确认这个库可以覆盖，再执行下面两行完成，不必重新还原：\n{finish}{}",
+                    failure.message
+                ),
+                exit_code: failure.exit_code,
+            });
+        }
+    };
+    let current_oid = current.as_ref().and_then(|value| value.get("oid")).and_then(Value::as_u64);
+    if current.is_some() && !(planned_oid.is_some() && planned_oid == current_oid) {
+        return Err(AppError {
+            code: "TARGET_CHANGED",
+            message: format!(
+                "备份已完整还原并通过核对（临时库 {staged}），但服务器上名为 {database} 的数据库在还原期间被删除重建过：它不是方案里确认要覆盖的那个库，没有动它；新还原的数据完整地保存在临时库 {staged} 里，没有丢失。\n确认要覆盖现在这个库，可在 psql 里执行下面两行完成；否则保留现状、把临时库改成别的名字即可：\n{finish}"
+            ),
+            exit_code: 2,
+        });
+    }
+    if current.is_some() {
+        let drop_result = if server_major >= 13 {
+            pg_sql(bin, host, port, user, password, "postgres", &drop_line).map(|_| ())
+        } else {
+            let terminate_sql = format!(
+                "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE datname = {} AND pid <> pg_catalog.pg_backend_pid();",
+                pg_quote_literal(database)
+            );
+            pg_sql(bin, host, port, user, password, "postgres", &terminate_sql).and_then(|_| pg_sql(bin, host, port, user, password, "postgres", &drop_line).map(|_| ()))
+        };
+        if let Err(failure) = drop_result {
+            match pg_database_present(bin, host, port, user, password, database) {
+                Some(true) => {
+                    return Err(AppError {
+                        code: failure.code,
+                        message: format!("备份已完整还原并通过核对（临时库 {staged}），但删除同名库 {database} 失败：旧库原样保留，没有数据丢失。\n{finish}{}", failure.message),
+                        exit_code: failure.exit_code,
+                    });
+                }
+                None => {
+                    return Err(AppError {
+                        code: failure.code,
+                        message: format!(
+                            "备份已完整还原并通过核对（临时库 {staged}），但删除同名库 {database} 的命令失败，而且连接已不可用，无法确认旧库还在不在：新数据在 {staged} 里，没有丢失。\n请重新连接后确认：旧库还在就执行下面两行，已经不在就只执行第二行：\n{finish}{}",
+                            failure.message
+                        ),
+                        exit_code: failure.exit_code,
+                    });
+                }
+                Some(false) => {}
+            }
+        }
+    }
+    let rename_sql = format!("ALTER DATABASE {} RENAME TO {};", pg_quote_ident(staged), pg_quote_ident(database));
+    if let Err(failure) = pg_sql(bin, host, port, user, password, "postgres", &rename_sql) {
+        return Err(AppError {
+            code: failure.code,
+            message: format!(
+                "备份已完整还原并通过核对，旧库 {database} 已删除，但把临时库改名为 {database} 失败：还原结果没有丢，目前完整的库是 {staged}。\n在 psql 里执行 {rename_sql} 即可。\n{}",
+                failure.message
+            ),
+            exit_code: failure.exit_code,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pg_restore_tests {
+    use super::*;
+
+    #[test]
+    fn parse_port_accepts_valid_ports() {
+        assert_eq!(parse_port("5432").unwrap(), 5432);
+        assert_eq!(parse_port(" 1 ").unwrap(), 1);
+        assert_eq!(parse_port("65535").unwrap(), 65535);
+    }
+
+    #[test]
+    fn parse_port_rejects_invalid_ports() {
+        for raw in ["5433x", "0", "70000", "", " ", "-1", "abc"] {
+            let error = parse_port(raw).expect_err(raw);
+            assert_eq!(error.code, "INVALID_INPUT", "{raw}");
+            assert_eq!(error.exit_code, 2, "{raw}");
+            assert!(error.message.starts_with("PostgreSQL 端口不是数字："), "{raw}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn parse_jobs_rejects_non_integers_and_clamps_small_values() {
+        let error = parse_jobs("4x").expect_err("4x");
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert_eq!(error.exit_code, 2);
+        assert!(error.message.contains("并行数不是整数"));
+        assert_eq!(parse_jobs("4").unwrap(), 4);
+        assert_eq!(parse_jobs("0").unwrap(), 1);
+        assert_eq!(parse_jobs("-2").unwrap(), 1);
+        assert!(parse_jobs("").is_err());
+    }
+
+    #[test]
+    fn pg_failure_classifies_password_missing_in_english_and_chinese() {
+        for text in ["psql: error: fe_sendauth: no password supplied", "psql: error: 没有提供口令"] {
+            let error = pg_failure(text, "db.example", 5432, "postgres", 2);
+            assert_eq!(error.code, "PG_PASSWORD_REQUIRED");
+            assert_eq!(error.exit_code, 2);
+            assert!(error.message.contains("db.example:5432"), "{}", error.message);
+            assert!(error.message.contains("PGPASSWORD"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn pg_failure_classifies_every_failure_kind() {
+        let cases: [(&str, &str, u8, &str); 12] = [
+            ("psql: error: FATAL: no pg_hba.conf entry for host \"127.0.0.1\"", "PG_CONNECT_DENIED", 2, "pg_hba.conf"),
+            ("psql: error: FATAL: password authentication failed for user \"postgres\"", "PG_AUTH_FAILED", 2, "password authentication failed"),
+            ("psql: error: 致命错误: 用户 \"postgres\" 口令认证失败", "PG_AUTH_FAILED", 2, "口令认证失败"),
+            ("psql: error: 致命错误: 用户 \"postgres\" 认证失败", "PG_AUTH_FAILED", 2, "认证失败"),
+            ("psql: error: could not connect to server: Connection refused", "PG_CONNECT_FAILED", 1, "Connection refused"),
+            ("psql: error: 连接失败: 拒绝连接", "PG_CONNECT_FAILED", 1, "拒绝连接"),
+            ("某条本地化且没有关键字的报错", "PG_CONNECT_FAILED", 2, "某条本地化且没有关键字的报错"),
+            ("ERROR: permission denied for database postgres", "PG_PERMISSION_DENIED", 3, "permission denied"),
+            ("错误: 权限不够", "PG_PERMISSION_DENIED", 3, "权限不够"),
+            ("ERROR: database \"foo\" does not exist", "PG_DB_NOT_FOUND", 3, "database \"foo\" does not exist"),
+            ("错误: 数据库 \"foo\" 不存在", "PG_DB_NOT_FOUND", 3, "数据库 \"foo\" 不存在"),
+            ("ERROR: syntax error at or near \"SELCT\"", "PG_QUERY_FAILED", 3, "syntax error"),
+        ];
+        for (text, code, psql_code, needle) in cases {
+            let error = pg_failure(text, "localhost", 5432, "postgres", psql_code);
+            assert_eq!(error.code, code, "{text}: {}", error.message);
+            assert_eq!(error.exit_code, 2, "{text}");
+            assert!(error.message.contains(needle), "{text}: {}", error.message);
+        }
+        let connect = pg_failure("某条本地化且没有关键字的报错", "localhost", 5432, "postgres", 2);
+        assert!(connect.message.starts_with("无法连接 localhost:5432：请确认 PostgreSQL 服务已启动、端口正确。"), "{}", connect.message);
+        let auth = pg_failure("psql: error: FATAL: password authentication failed for user \"postgres\"", "localhost", 5432, "postgres", 2);
+        assert!(auth.message.starts_with("用户 postgres 连接 localhost:5432 失败：密码错误，或该用户不存在。"), "{}", auth.message);
+        let query = pg_failure("", "localhost", 5432, "postgres", 3);
+        assert_eq!(query.code, "PG_QUERY_FAILED");
+        assert!(query.message.contains("（没有错误输出）"), "{}", query.message);
+    }
+
+    #[test]
+    fn staging_name_has_suffix_and_fits_63_bytes() {
+        assert_eq!(pg_staging_name_with_suffix("mydb", "a1b2c3"), "mydb__restoring_a1b2c3");
+        let long_ascii = "a".repeat(80);
+        let name = pg_staging_name_with_suffix(&long_ascii, "0f0f0f");
+        assert_eq!(name.len(), 63);
+        assert!(name.ends_with("__restoring_0f0f0f"));
+        assert!(name.starts_with(&"a".repeat(45)));
+    }
+
+    #[test]
+    fn staging_name_truncates_chinese_without_splitting_characters() {
+        let chinese = "中文库".repeat(20); // 180 字节
+        let name = pg_staging_name_with_suffix(&chinese, "abcdef");
+        assert!(name.len() <= 63, "{}", name.len());
+        assert!(name.ends_with("__restoring_abcdef"));
+        assert!(!name.contains('\u{fffd}'));
+        let stem = name.strip_suffix("__restoring_abcdef").unwrap();
+        assert_eq!(stem.len(), 45);
+        assert_eq!(stem.chars().count(), 15);
+        assert!(chinese.starts_with(stem));
+        // 汉字与 ASCII 混排：45 字节落在汉字中间时往前退到字符边界
+        let mixed = format!("a{}", "中".repeat(40));
+        let name = pg_staging_name_with_suffix(&mixed, "123456");
+        let stem = name.strip_suffix("__restoring_123456").unwrap();
+        assert_eq!(stem.len(), 43);
+        assert!(mixed.starts_with(stem));
+        assert!(name.len() <= 63);
+    }
+
+    #[test]
+    fn drop_line_uses_force_only_from_pg13() {
+        assert_eq!(pg_drop_line("db\"x", 13), "DROP DATABASE \"db\"\"x\" WITH (FORCE);");
+        assert_eq!(pg_drop_line("db", 12), "DROP DATABASE \"db\";");
+    }
+
+    #[test]
+    fn restore_log_path_is_beside_dump_and_cmdline_quotes_whitespace() {
+        let path = Path::new(r"C:\backup\我的 dump.dump");
+        assert_eq!(pg_restore_log_path(path), PathBuf::from(r"C:\backup\我的 dump.dump.restore.log"));
+        let argv = vec!["C:\\Program Files\\pg\\pg_restore.exe".to_string(), "-d".into(), "mydb".into()];
+        assert_eq!(pg_cmdline(&argv), "\"C:\\Program Files\\pg\\pg_restore.exe\" -d mydb");
+    }
 }
 
 fn find_sqlcmd() -> Option<PathBuf> {
@@ -2293,10 +3252,17 @@ fn command_restored(args: &[String]) -> AppResult<Value> {
     if !args.iter().any(|arg| arg == "--yes") {
         return Err(AppError { code: "NEED_CONFIRM", message: "删除数据库需要 --yes。".into(), exit_code: 2 });
     }
-    let drop_sql = format!("DROP DATABASE {}{};", pg_quote_ident(&database), if args.iter().any(|arg| arg == "--force") { " WITH (FORCE)" } else { "" });
+    let force = args.iter().any(|arg| arg == "--force");
+    // `DROP ... WITH (FORCE)` 只有 13 及以上才认；更早的服务器按 pg_drop_line 的写法，先断开这个库的连接再删
+    let (server_major, _) = pg_server_version(&pg_bin, &host, port, &user, &password).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error.message, exit_code: 2 })?;
+    if force && server_major < 13 {
+        let terminate = format!("SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE datname = {} AND pid <> pg_catalog.pg_backend_pid();", pg_quote_literal(&database));
+        pg_scalar(&pg_bin, &host, port, &user, &password, "postgres", &terminate).map_err(|error| AppError { code: "DROP_FAILED", message: error, exit_code: 6 })?;
+    }
+    let drop_sql = pg_drop_line(&database, server_major);
     pg_scalar(&pg_bin, &host, port, &user, &password, "postgres", &drop_sql).map_err(|error| AppError { code: "DROP_FAILED", message: error, exit_code: 6 })?;
     let journal_error = forget_restored(&engine, &server, &database).err();
-    Ok(json!({"ok": true, "action": "restored_drop", "dropped": true, "existed": true, "database": database, "forced": args.iter().any(|arg| arg == "--force"), "journal_error": journal_error}))
+    Ok(json!({"ok": true, "action": "restored_drop", "dropped": true, "existed": true, "database": database, "forced": force, "journal_error": journal_error}))
 }
 
 fn sql_restore_statement(disk: &str, database: &str, position: i64, moves: &[(String, String)], replace: bool) -> String {
@@ -2416,6 +3382,343 @@ fn parent_directory(path: &str) -> String {
     trimmed[..index].to_string()
 }
 
+fn query_database_identity(connection: &odbc_api::Connection<'_>, db: &str, timeout: u32) -> Result<Option<Value>, String> {
+    let rows = odbc_query(
+        connection,
+        &format!(
+            "SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(23), create_date, 121) AS created, LOWER(CONVERT(varchar(36), service_broker_guid)) AS broker_guid, state_desc AS state FROM sys.databases WHERE name = {}",
+            tsql_literal(db)
+        ),
+        timeout,
+    )?;
+    let Some(row) = rows.first() else { return Ok(None); };
+    let Some(id) = row_text(row, "id").and_then(|value| value.trim().parse::<i64>().ok()) else { return Ok(None); };
+    Ok(Some(json!({
+        "id": id,
+        "created": row_text(row, "created").unwrap_or_default().trim().to_string(),
+        "broker_guid": row_text(row, "broker_guid").unwrap_or_default().trim().to_ascii_lowercase(),
+        "state": row.get("state").cloned().unwrap_or(Value::Null)
+    })))
+}
+
+fn database_state(connection: &odbc_api::Connection<'_>, db: &str, timeout: u32) -> Result<Option<String>, String> {
+    let rows = odbc_query(connection, &format!("SELECT state_desc FROM sys.databases WHERE name = {}", tsql_literal(db)), timeout)?;
+    Ok(rows.first().and_then(|row| row_text(row, "state_desc")))
+}
+
+fn same_database_identity(planned: &Value, current: &Value) -> bool {
+    if !planned.is_object() || !current.is_object() {
+        return false;
+    }
+    ["id", "created", "broker_guid"].iter().all(|key| planned.get(*key) == current.get(*key))
+}
+
+fn target_changed_error(planned: &Value, current: &Value, db: &str, address: &str) -> AppError {
+    let _ = current;
+    let what = if planned.is_object() { "在出方案之后被删除重建过" } else { "是在出方案之后才出现的" };
+    AppError {
+        code: "TARGET_CHANGED",
+        message: format!(
+            "实例 {address} 上名为 {db} 的数据库{what}：它不是方案里确认要覆盖的那个库，已中止，没有改动任何数据库。\n确认要覆盖现在这个库，请重新执行一次（重新出方案、重新确认）。"
+        ),
+        exit_code: 2,
+    }
+}
+
+fn database_file_keys(connection: &odbc_api::Connection<'_>, db: &str, timeout: u32) -> Result<HashSet<String>, String> {
+    let rows = odbc_query(connection, &format!("SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID({})", tsql_literal(db)), timeout)?;
+    Ok(rows.iter().filter_map(|row| row_text(row, "physical_name")).map(|path| norm_server_path(&path)).collect())
+}
+
+fn can_create_database(connection: &odbc_api::Connection<'_>, timeout: u32) -> Result<bool, String> {
+    let rows = odbc_query(
+        connection,
+        "SELECT IS_SRVROLEMEMBER('sysadmin') AS sysadmin, IS_SRVROLEMEMBER('dbcreator') AS dbcreator, HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') AS can_create",
+        timeout,
+    )?;
+    let Some(row) = rows.first() else { return Ok(false); };
+    let truthy = |name: &str| -> bool {
+        match row.get(name) {
+            Some(Value::String(text)) => text.trim().parse::<i64>().map(|value| value != 0).unwrap_or(false),
+            Some(Value::Number(number)) => number.as_i64().map(|value| value != 0).unwrap_or(false),
+            Some(Value::Bool(flag)) => *flag,
+            _ => false,
+        }
+    };
+    Ok(truthy("sysadmin") || truthy("dbcreator") || truthy("can_create"))
+}
+
+fn staging_name(db: &str, random_hex: &str) -> String {
+    let prefix: String = db.chars().take(100).collect();
+    format!("{prefix}__restoring_{random_hex}")
+}
+
+fn random_hex6() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|duration| duration.as_nanos() as u64).unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ count.wrapping_mul(0x9e3779b97f4a7c15);
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    format!("{:06x}", x & 0xff_ffff)
+}
+
+fn staging_name_for(connection: &odbc_api::Connection<'_>, db: &str, timeout: u32) -> AppResult<String> {
+    for _ in 0..50 {
+        let candidate = staging_name(db, &random_hex6());
+        match database_state(connection, &candidate, timeout) {
+            Ok(None) => return Ok(candidate),
+            Ok(Some(_)) => continue,
+            Err(error) => return Err(AppError { code: "SQL_ERROR", message: format!("检查临时数据库名是否可用失败：{error}"), exit_code: 6 }),
+        }
+    }
+    Err(AppError::internal("找不到可用的临时数据库名，已中止，没有改动任何数据库。"))
+}
+
+/// 服务端磁盘上是否存在 path。xp_fileexist 的三列不能按列名取：中文版 SQL Server 经 ODBC 返回的前两个列名
+/// 相同（都被截成"文件?"），按名字建表时"是否存在"会被"是否目录"覆盖，于是任何文件都像不存在。
+/// 所以先把结果灌进表变量，再按自己起的列名取第一列。
+fn server_file_exists(connection: &odbc_api::Connection<'_>, path: &str, timeout: u32) -> Result<bool, String> {
+    let sql = format!(
+        "DECLARE @dgt_fileexist TABLE (file_exists int, is_directory int, parent_exists int); INSERT INTO @dgt_fileexist EXEC master.dbo.xp_fileexist {}; SELECT file_exists FROM @dgt_fileexist;",
+        tsql_literal(path)
+    );
+    let rows = odbc_query(connection, &sql, timeout)?;
+    Ok(rows.first().map(|row| row_bool(row, "file_exists")).unwrap_or(false))
+}
+
+fn existing_server_files(connection: &odbc_api::Connection<'_>, targets: &[String], timeout: u32) -> (HashSet<String>, String) {
+    let mut found = HashSet::new();
+    if targets.is_empty() {
+        return (found, String::new());
+    }
+    let probe = match odbc_query(connection, "SELECT TOP (1) physical_name FROM sys.master_files WHERE database_id = 1 AND type = 0", timeout) {
+        Ok(rows) => rows.into_iter().next(),
+        Err(error) => return (found, format!("xp_fileexist 执行失败：{error}")),
+    };
+    if let Some(probe) = probe {
+        let Some(path) = row_text(&probe, "physical_name") else {
+            return (found, "当前登录探测不到服务端磁盘（xp_fileexist 对已知存在的文件也返回不存在，常见于非 sysadmin 的 SQL 账号）".to_string());
+        };
+        match server_file_exists(connection, &path, timeout) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (found, "当前登录探测不到服务端磁盘（xp_fileexist 对已知存在的文件也返回不存在，常见于非 sysadmin 的 SQL 账号）".to_string());
+            }
+            Err(error) => return (found, format!("xp_fileexist 执行失败：{error}")),
+        }
+    }
+    let mut error = String::new();
+    for target in targets {
+        match server_file_exists(connection, target, timeout) {
+            Ok(true) => {
+                found.insert(norm_server_path(target));
+            }
+            Ok(false) => {}
+            Err(exc) => {
+                if error.is_empty() {
+                    error = format!("xp_fileexist 执行失败：{exc}");
+                }
+            }
+        }
+    }
+    (found, error)
+}
+
+fn restore_file_conflicts(connection: &odbc_api::Connection<'_>, targets: &[String], db: &str, timeout: u32) -> Result<(Vec<Value>, String), String> {
+    let original: HashMap<String, String> = targets.iter().map(|target| (norm_server_path(target), target.clone())).collect();
+    let sql = format!(
+        "SELECT DB_NAME(database_id) AS owner, physical_name, CASE WHEN database_id = DB_ID({}) THEN 1 ELSE 0 END AS same_db FROM sys.master_files",
+        tsql_literal(db)
+    );
+    let rows = odbc_query(connection, &sql, timeout)?;
+    let mut conflicts: Vec<Value> = Vec::new();
+    let mut unregistered: HashSet<String> = original.keys().cloned().collect();
+    for row in &rows {
+        let Some(physical) = row_text(row, "physical_name") else { continue; };
+        let key = norm_server_path(&physical);
+        let Some(original_target) = original.get(&key) else { continue; };
+        unregistered.remove(&key);
+        if !row_bool(row, "same_db") {
+            conflicts.push(json!({"target": original_target, "database": row_text(row, "owner").unwrap_or_default()}));
+        }
+    }
+    let remaining: Vec<String> = unregistered.iter().filter_map(|key| original.get(key).cloned()).collect();
+    let (found, error) = existing_server_files(connection, &remaining, timeout);
+    let mut found_sorted: Vec<String> = found.into_iter().collect();
+    found_sorted.sort();
+    for key in found_sorted {
+        if let Some(target) = original.get(&key) {
+            conflicts.push(json!({"target": target, "database": ""}));
+        }
+    }
+    Ok((conflicts, error))
+}
+
+fn refuse_file_conflicts(conflicts: &[Value], address: &str) -> AppResult<()> {
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let lines = conflicts.iter().map(|item| {
+        let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+        let database = item.get("database").and_then(Value::as_str).unwrap_or("");
+        if database.is_empty() {
+            format!("  {target}（磁盘上已存在，不属于任何数据库）")
+        } else {
+            format!("  {target} → 数据库 {database}")
+        }
+    }).collect::<Vec<_>>().join("\n");
+    Err(AppError {
+        code: "RESTORE_FILE_CONFLICT",
+        message: format!(
+            "还原目标文件在实例 {address} 上已经存在、又不属于要还原的库，已中止（继续执行会把它们直接覆盖掉）：\n{lines}\n请更换目标库名，或用 --data-dir / --log-dir 指定其它目录；确认那些文件没用也可以先手动删除。"
+        ),
+        exit_code: 2,
+    })
+}
+
+fn bracket_ident(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+struct SqlcmdLogin<'a> {
+    server: &'a str,
+    auth: &'a str,
+    user: &'a str,
+    password: &'a str,
+    timeout: u32,
+}
+
+fn sqlcmd_exec(login: &SqlcmdLogin<'_>, statement: &str) -> Result<(), String> {
+    let (code, out, err) = run_sqlcmd(login.server, login.auth, login.user, login.password, statement, login.timeout)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+        Err(if detail.is_empty() { format!("sqlcmd 退出码 {code}") } else { format!("sqlcmd 退出码 {code}：{detail}") })
+    }
+}
+
+fn staging_failed_note(connection: &odbc_api::Connection<'_>, db: &str, staged: &str, login: &SqlcmdLogin<'_>) -> String {
+    let mut note = format!("这次是先把备份还原成临时库 {staged}，所以旧库 {db} 没有被改动");
+    match database_state(connection, db, login.timeout) {
+        Ok(Some(state)) => note.push_str(&format!("（仍在实例上，状态 {state}）。\n")),
+        Ok(None) => note.push_str("。\n"),
+        Err(_) => note.push_str("（连接已不可用，未能复查它的状态）。\n"),
+    }
+    let first_line = |error: &str| -> String { error.lines().next().unwrap_or("").chars().take(200).collect() };
+    match database_state(connection, staged, login.timeout) {
+        Ok(Some(_)) => {
+            let drop_sql = format!("DROP DATABASE {}", bracket_ident(staged));
+            let cleanup = match sqlcmd_exec(login, &drop_sql) {
+                Ok(()) => Ok(()),
+                Err(_) => sqlcmd_exec(login, &format!("ALTER DATABASE {} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", bracket_ident(staged))).and_then(|()| sqlcmd_exec(login, &drop_sql)),
+            };
+            match cleanup {
+                Ok(()) => note.push_str(&format!("还原到一半的临时库 {staged} 已删除。\n")),
+                Err(error) => note.push_str(&format!("还原到一半的临时库 {staged} 未能自动删除（{}）：它只是这次还原的半成品，确认后可以手动删除。\n", first_line(&error))),
+            }
+        }
+        Ok(None) => {}
+        Err(error) => note.push_str(&format!("还原到一半的临时库 {staged} 未能自动删除（{}）：它只是这次还原的半成品，确认后可以手动删除。\n", first_line(&error))),
+    }
+    note
+}
+
+fn swap_staged_database(
+    connection: &odbc_api::Connection<'_>,
+    db: &str,
+    staged: &str,
+    planned: &Value,
+    address: &str,
+    login: &SqlcmdLogin<'_>,
+) -> AppResult<()> {
+    let finish = format!(
+        "通常是还有程序连着旧库：关闭那些连接后，在 SSMS 里执行下面两行即可完成，不必重新还原：\nDROP DATABASE {};\nALTER DATABASE {} MODIFY NAME = {};\n",
+        bracket_ident(db),
+        bracket_ident(staged),
+        bracket_ident(db)
+    );
+    let finish_tail = format!(
+        "DROP DATABASE {};\nALTER DATABASE {} MODIFY NAME = {};",
+        bracket_ident(db),
+        bracket_ident(staged),
+        bracket_ident(db)
+    );
+    let current = match query_database_identity(connection, db, login.timeout) {
+        Ok(identity) => identity.unwrap_or(Value::Null),
+        Err(error) => {
+            return Err(AppError {
+                code: "SQL_RESTORE_FAILED",
+                message: format!(
+                    "备份已完整还原并通过核对（临时库 {staged}），但删除旧库 {db} 之前没能确认同名库现在是不是方案里的那一个（连接失败）：旧库和新库都没有被改动，没有数据丢失。\n到 SSMS 里确认实例 {address} 上的 {db} 可以覆盖后，执行下面两行即可完成，不必重新还原：\n{finish_tail}\n原始错误：{error}"
+                ),
+                exit_code: 6,
+            });
+        }
+    };
+    // 旧库已经不在：没有任何东西会被覆盖，直接把临时库改成目标名（与 Python `_swap_staged_database` 一致）。
+    if !current.is_null() && !same_database_identity(planned, &current) {
+        return Err(AppError {
+            code: "TARGET_CHANGED",
+            message: format!(
+                "备份已完整还原并通过核对（临时库 {staged}），但实例 {address} 上名为 {db} 的数据库在还原期间被删除重建过：它不是方案里确认要覆盖的那个库，没有动它；新还原的数据完整地保存在临时库 {staged} 里，没有丢失。\n确认要覆盖现在这个库，可在 SSMS 里执行下面两行完成；否则保留现状、把临时库改成别的名字即可：\n{finish_tail}"
+            ),
+            exit_code: 2,
+        });
+    }
+    if !current.is_null() {
+        let drop_sql = format!("DROP DATABASE {}", bracket_ident(db));
+        if let Err(error) = sqlcmd_exec(login, &drop_sql) {
+            match query_database_identity(connection, db, login.timeout) {
+                Err(query_error) => {
+                    return Err(AppError {
+                        code: "SQL_RESTORE_FAILED",
+                        message: format!(
+                            "备份已完整还原并通过核对（临时库 {staged}），但删除同名库 {db} 时连接中断，旧库是否已被删除无法确认：新还原的数据完整地保存在临时库 {staged} 里，没有丢失。\n到 SSMS 里确认实例上的情况：旧库还在，关闭占用它的连接后执行下面两行；旧库已经不在，只执行第二行。都不必重新还原：\n{finish_tail}\n原始错误：{error}\n查询错误：{query_error}"
+                        ),
+                        exit_code: 6,
+                    });
+                }
+                Ok(Some(after)) => {
+                    if same_database_identity(planned, &after) {
+                        return Err(AppError {
+                            code: "SQL_RESTORE_FAILED",
+                            message: format!(
+                                "备份已完整还原并通过核对（临时库 {staged}），但删除同名库 {db} 失败：旧库原样保留，没有数据丢失。\n{finish}原始错误：{error}"
+                            ),
+                            exit_code: 6,
+                        });
+                    }
+                    return Err(AppError {
+                        code: "SQL_RESTORE_FAILED",
+                        message: format!(
+                            "备份已完整还原并通过核对（临时库 {staged}），删除同名库 {db} 的命令报错，而实例 {address} 上现在名为 {db} 的数据库已经不是方案里的那一个（被删除重建过），没有动它：新还原的数据完整地保存在临时库 {staged} 里，没有丢失。\n确认要覆盖现在这个库，可在 SSMS 里执行下面两行完成；否则保留现状、把临时库改成别的名字即可：\n{finish_tail}\n原始错误：{error}"
+                        ),
+                        exit_code: 6,
+                    });
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+    if let Err(error) = sqlcmd_exec(login, &format!("ALTER DATABASE {} MODIFY NAME = {}", bracket_ident(staged), bracket_ident(db))) {
+        return Err(AppError {
+            code: "SQL_RESTORE_FAILED",
+            message: format!(
+                "备份已完整还原并通过核对，旧库 {db} 已删除，但把临时库 {staged} 改名为 {db} 失败：还原结果没有丢，目前完整的库是 {staged}。\n在 SSMS 里执行 ALTER DATABASE {} MODIFY NAME = {}; 即可。\n原始错误：{error}",
+                bracket_ident(staged),
+                bracket_ident(db)
+            ),
+            exit_code: 6,
+        });
+    }
+    Ok(())
+}
+
 fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     let value = arg_value(args, "--path").ok_or_else(|| AppError::input("restore 需要 --path"))?;
     let path = require_file(&value, "BAK 文件")?;
@@ -2481,6 +3784,15 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
         if header.get("KeyAlgorithm").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) || header.get("EncryptorType").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) {
             return Err(AppError { code: "ENCRYPTED_BACKUP", message: format!("数据库 {source_db}（Position {position}）是加密备份，需要先还原证书，工具不处理证书。"), exit_code: 2 });
         }
+        // FamilyCount 读不到就不还原：默认当成 1 会把条带备份当成单文件备份放过去
+        let family_count = match header.get("FamilyCount") {
+            Some(Value::Number(number)) => number.as_u64().map(|number| number as usize),
+            Some(Value::String(text)) => text.trim().parse::<usize>().ok(),
+            _ => None,
+        }.ok_or_else(|| AppError { code: "SQL_ERROR", message: format!("读取数据库 {source_db}（Position {position}）备份头的 FamilyCount 失败，无法确认是不是条带备份，已中止。"), exit_code: 6 })?;
+        if family_count > 1 {
+            return Err(AppError { code: "STRIPED_BACKUP", message: format!("该媒体集由 {family_count} 个 .bak 文件组成（条带备份）：需要同一媒体集的全部文件，工具只直接还原单文件备份。"), exit_code: 2 });
+        }
         let db = explicit_db.clone().unwrap_or(source_db.clone());
         if db.chars().count() > 128 || db.contains(']') {
             return Err(AppError::input(format!("目标数据库名不合法：{db}")));
@@ -2494,25 +3806,69 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
         }
         let existing_rows = odbc_query(&connection, &format!("SELECT name, state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询目标库 {db} 失败：{error}"), exit_code: 6 })?;
         let exists = !existing_rows.is_empty();
-        let safe_db = db.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect::<String>();
-        let mut moves = Vec::new();
-        for file in &files {
-            let logical = file.get("LogicalName").and_then(Value::as_str).unwrap_or("");
-            let physical = file.get("PhysicalName").and_then(Value::as_str).unwrap_or("");
-            if logical.is_empty() {
-                continue;
-            }
-            let base_name = physical.rsplit(['\\', '/']).next().unwrap_or(physical);
-            let is_log = file.get("Type").and_then(Value::as_str) == Some("L") || base_name.to_ascii_lowercase().ends_with(".ldf");
-            let directory = if is_log { &log_dir } else { &data_dir };
-            let file_name = if is_log { format!("{safe_db}_log.ldf") } else { format!("{safe_db}.mdf") };
-            let target = format!("{}\\{}", directory.trim_end_matches(['\\', '/']), file_name);
-            moves.push((logical.to_string(), target));
-        }
+        let mut moves = restore_moves(&files, &db, &data_dir, &log_dir);
         if moves.is_empty() {
             return Err(AppError::input(format!("数据库 {db} 无法从备份文件生成 MOVE 目标。")));
         }
-        let statement = sql_restore_statement(&disk, &db, position, &moves, replace);
+        let targets: Vec<String> = moves.iter().filter_map(|item| item.get("target").and_then(Value::as_str).map(str::to_string)).collect();
+        let mut warnings: Vec<String> = Vec::new();
+        if exists && !replace {
+            warnings.push(format!("目标库 {db} 已存在；如确认覆盖请加 --replace。"));
+        }
+        let target: Value = if exists {
+            match query_database_identity(&connection, &db, timeout) {
+                Ok(identity) => identity.unwrap_or(Value::Null),
+                Err(error) => return Err(AppError { code: "SQL_ERROR", message: format!("查询目标库 {db} 的身份失败：{error}"), exit_code: 6 }),
+            }
+        } else {
+            Value::Null
+        };
+        let owned: HashSet<String> = if exists {
+            match database_file_keys(&connection, &db, timeout) {
+                Ok(keys) => keys,
+                Err(error) => {
+                    if replace {
+                        return Err(AppError { code: "SQL_ERROR", message: format!("查询目标库 {db} 的文件失败：{error}"), exit_code: 6 });
+                    }
+                    warnings.push(format!("没能查询目标库 {db} 现有的文件：{error}"));
+                    HashSet::new()
+                }
+            }
+        } else {
+            HashSet::new()
+        };
+        let in_place = exists && replace && covers(&owned, &targets);
+        let replace_mode_value = if in_place {
+            Value::String("in-place".into())
+        } else if exists && replace {
+            Value::String("staged".into())
+        } else {
+            Value::Null
+        };
+        if exists && replace && !in_place {
+            let before: HashMap<String, String> = moves.iter().filter_map(|item| {
+                let logical = item.get("logical").and_then(Value::as_str)?;
+                let target = item.get("target").and_then(Value::as_str)?;
+                Some((logical.to_string(), target.to_string()))
+            }).collect();
+            moves = move_aside(&moves, &db, &owned);
+            for item in &moves {
+                let logical = item.get("logical").and_then(Value::as_str).unwrap_or("");
+                let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+                if let Some(old) = before.get(logical) {
+                    if old != target {
+                        warnings.push(format!("落点 {old} 是同名库现有的文件：新库会写到同目录的 {target}，旧文件随后随同名库一起删除。"));
+                    }
+                }
+            }
+        }
+        let final_targets: Vec<String> = moves.iter().filter_map(|item| item.get("target").and_then(Value::as_str).map(str::to_string)).collect();
+        let (conflicts, files_check_error) = restore_file_conflicts(&connection, &final_targets, &db, timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("检查还原目标文件冲突失败：{error}"), exit_code: 6 })?;
+        refuse_file_conflicts(&conflicts, &server)?;
+        if !files_check_error.is_empty() && !in_place {
+            warnings.push(format!("没能检查目标目录里是否已有不属于任何数据库的文件（{files_check_error}）：执行时语句不带 REPLACE，落到这种文件上 SQL Server 会拒绝还原（Msg 3142）而不是覆盖；届时换目录，或先手动清理。"));
+        }
+        let statement = sql_restore_statement(&disk, &db, position, &move_pairs(&moves), in_place);
         sets.push(json!({
             "position": position,
             "database": db,
@@ -2522,22 +3878,24 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
             "exists": exists,
             "existing": existing_rows,
             "replace": replace && exists,
-            "files": moves.iter().map(|(logical, target)| json!({"logical": logical, "target": target})).collect::<Vec<_>>(),
+            "target": target,
+            "replace_mode": replace_mode_value,
+            "has_checksums": row_bool(header, "HasBackupChecksums"),
+            "files_check_error": files_check_error,
+            "files": moves,
             "statement": statement,
-            "warnings": if exists && !replace { vec![format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")] } else { Vec::new() }
+            "warnings": warnings
         }));
     }
     let any_exists = sets.iter().any(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false));
     let first = sets[0].clone();
     let combined_statement = sets.iter().filter_map(|set| set.get("statement").and_then(Value::as_str)).collect::<Vec<_>>().join("\nGO\n\n");
-    let warnings: Vec<String> = if any_exists && !replace {
-        sets.iter()
-            .filter(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false))
-            .filter_map(|set| set.get("database").and_then(Value::as_str).map(|db| format!("目标库 {db} 已存在；如确认覆盖请加 --replace。")))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let warnings: Vec<String> = sets
+        .iter()
+        .filter_map(|set| set.get("warnings").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
     let plan = json!({
         "ok": true,
         "action": "restore_plan",
@@ -2559,6 +3917,9 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
         "exists": any_exists,
         "existing": first["existing"],
         "replace": replace && any_exists,
+        "target": first["target"],
+        "replace_mode": first["replace_mode"],
+        "files_check_error": first["files_check_error"],
         "files": first["files"],
         "statement": combined_statement,
         "warnings": warnings
@@ -2570,26 +3931,136 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
         let names: Vec<String> = sets.iter().filter(|set| set.get("exists").and_then(Value::as_bool).unwrap_or(false)).filter_map(|set| set.get("database").and_then(Value::as_str).map(str::to_string)).collect();
         return Err(AppError { code: "DB_EXISTS", message: format!("目标库 {} 已存在；如确认覆盖请加 --replace。", names.join("、")), exit_code: 2 });
     }
+    let login = SqlcmdLogin { server: &server, auth: &auth, user: &user, password: &password, timeout };
+    // 原地覆盖直接改写在线旧库的文件：备份要是还原到中途才坏掉，旧库会停在 RESTORING，原数据救不回来。
+    // 所以先把每个要原地覆盖的备份集完整读一遍（VERIFYONLY），任何一个通不过就不碰任何数据库。
+    for set in sets.iter().filter(|set| set.get("replace_mode").and_then(Value::as_str) == Some("in-place")) {
+        let position = set.get("position").and_then(Value::as_i64).unwrap_or(1);
+        let checksums = if set.get("has_checksums").and_then(Value::as_bool).unwrap_or(false) { ", CHECKSUM" } else { "" };
+        let verify = format!("RESTORE VERIFYONLY FROM {disk} WITH FILE = {position}{checksums};");
+        let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, &verify, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
+        if code != 0 {
+            return Err(AppError {
+                code: "BACKUP_VERIFY_FAILED",
+                message: format!("第 {position} 个备份集没有通过 RESTORE VERIFYONLY 校验，没有改动任何数据库（sqlcmd 退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }),
+                exit_code: 6,
+            });
+        }
+    }
     let mut outcomes = Vec::new();
     for set in &sets {
         let db = set.get("database").and_then(Value::as_str).unwrap_or_default().to_string();
-        let statement = set.get("statement").and_then(Value::as_str).unwrap_or_default();
-        let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, statement, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
-        if code != 0 {
-            return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("还原数据库 {db} 失败（sqlcmd 退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 6 });
+        let replace_mode_value = set.get("replace_mode").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut staged_handle: Option<String> = None;
+        let mut dropped = false;
+        let replaced: bool;
+        if replace_mode_value == "staged" {
+            let planned_target = set.get("target").cloned().unwrap_or(Value::Null);
+            let current = match query_database_identity(&connection, &db, timeout) {
+                Ok(identity) => identity.unwrap_or(Value::Null),
+                Err(error) => return Err(AppError { code: "SQL_ERROR", message: format!("查询数据库 {db} 的身份失败：{error}"), exit_code: 6 }),
+            };
+            if current.is_null() || !same_database_identity(&planned_target, &current) {
+                return Err(target_changed_error(&planned_target, &current, &db, &server));
+            }
+            let allowed = can_create_database(&connection, timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("检查建库权限失败：{error}"), exit_code: 6 })?;
+            if !allowed {
+                return Err(AppError {
+                    code: "PERMISSION_DENIED",
+                    message: format!(
+                        "还原的目标文件不是旧库现有的文件（换了目录，或文件布局不同），要先把备份还原成一个临时库、再删除旧库 {db} 并给新库改名；而当前登录没有创建数据库的权限。已中止，没有改动任何数据库。\n请改用有 dbcreator / sysadmin 权限的账号，或不指定目录、按旧库原来的文件位置覆盖。"
+                    ),
+                    exit_code: 6,
+                });
+            }
+            let staged = staging_name_for(&connection, &db, timeout)?;
+            let plan_moves: Vec<Value> = set.get("files").and_then(Value::as_array).cloned().unwrap_or_default();
+            let owned_now = database_file_keys(&connection, &db, timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("查询目标库 {db} 的文件失败：{error}"), exit_code: 6 })?;
+            let staged_moves = move_aside(&plan_moves, &db, &owned_now);
+            let position = set.get("position").and_then(Value::as_i64).unwrap_or(1);
+            let staged_statement = sql_restore_statement(&disk, &staged, position, &move_pairs(&staged_moves), false);
+            match run_sqlcmd(&server, &auth, &user, &password, &staged_statement, timeout) {
+                Ok((0, _, _)) => {}
+                Ok((code, out, err)) => {
+                    let note = staging_failed_note(&connection, &db, &staged, &login);
+                    let detail = if err.trim().is_empty() { out.trim().to_string() } else { err.trim().to_string() };
+                    return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("还原失败（sqlcmd 退出码 {code}）：{detail}\n{note}"), exit_code: 6 });
+                }
+                Err(error) => {
+                    let note = staging_failed_note(&connection, &db, &staged, &login);
+                    return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("还原失败：{error}\n{note}"), exit_code: 6 });
+                }
+            }
+            match database_state(&connection, &staged, timeout) {
+                Ok(Some(state)) if state == "ONLINE" => {}
+                other => {
+                    let state_text = match other {
+                        Ok(Some(state)) => state,
+                        Ok(None) => "不存在".to_string(),
+                        Err(error) => format!("查询失败：{error}"),
+                    };
+                    return Err(AppError {
+                        code: "SQL_RESTORE_INCOMPLETE",
+                        message: format!("临时库 {staged} 的 RESTORE 已执行但未 ONLINE（当前：{state_text}）；旧库 {db} 没有被改动。请到 SSMS 检查临时库，确认不要了就删除。"),
+                        exit_code: 6,
+                    });
+                }
+            }
+            swap_staged_database(&connection, &db, &staged, &planned_target, &server, &login)?;
+            dropped = true;
+            replaced = true;
+            staged_handle = Some(staged);
+        } else {
+            if replace_mode_value == "in-place" {
+                // 原地覆盖直接改写现有库的文件：执行前复核它还是方案里那一个（出了方案之后被删掉重建过的，不覆盖），
+                // 和 staged 分支一样。全新还原（replace_mode 为空）不涉及现有库，不用查。
+                let planned_target = set.get("target").cloned().unwrap_or(Value::Null);
+                let current = match query_database_identity(&connection, &db, timeout) {
+                    Ok(identity) => identity.unwrap_or(Value::Null),
+                    Err(error) => return Err(AppError { code: "SQL_ERROR", message: format!("查询数据库 {db} 的身份失败：{error}"), exit_code: 6 }),
+                };
+                if current.is_null() || !same_database_identity(&planned_target, &current) {
+                    return Err(target_changed_error(&planned_target, &current, &db, &server));
+                }
+            }
+            let statement = set.get("statement").and_then(Value::as_str).unwrap_or_default();
+            let (code, out, err) = run_sqlcmd(&server, &auth, &user, &password, statement, timeout).map_err(|error| AppError { code: "SQL_RESTORE_FAILED", message: error, exit_code: 6 })?;
+            if code != 0 {
+                // 原地覆盖失败后旧库是什么样，如实告诉用户：RESTORING 表示已经开始改写它的文件，原数据不能用了。
+                let state_note = if replace_mode_value == "in-place" {
+                    match database_state(&connection, &db, timeout) {
+                        Ok(Some(state)) if state.eq_ignore_ascii_case("RESTORING") => format!(" 原地覆盖已经开始改写数据库 {db} 的文件，它现在处于 RESTORING 状态，原数据已不能使用：请换一份完好的备份重新还原（--replace），或确认不要后手动删除这个库。"),
+                        Ok(Some(state)) => format!(" 数据库 {db} 当前状态：{state}。"),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                return Err(AppError { code: "SQL_RESTORE_FAILED", message: format!("还原数据库 {db} 失败（sqlcmd 退出码 {code}）：{}{}", if err.trim().is_empty() { out } else { err }, state_note), exit_code: 6 });
+            }
+            replaced = replace_mode_value == "in-place";
         }
         let state = odbc_query(&connection, &format!("SELECT state_desc FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).map_err(|error| AppError { code: "SQL_ERROR", message: format!("核对数据库 {db} 状态失败：{error}"), exit_code: 6 })?;
         let final_state = state.first().and_then(|row| row.get("state_desc")).cloned().unwrap_or(Value::Null);
         if final_state.as_str() != Some("ONLINE") {
-            return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: format!("数据库 {db} 的 RESTORE 已执行但未 ONLINE（当前：{final_state}）。"), exit_code: 6 });
+            let detail = if replace_mode_value == "staged" {
+                format!("旧库 {db} 已删除、新库已从临时库改名，但数据库 {db} 未 ONLINE（当前：{final_state}）。")
+            } else {
+                format!("数据库 {db} 的 RESTORE 已执行但未 ONLINE（当前：{final_state}）。")
+            };
+            return Err(AppError { code: "SQL_RESTORE_INCOMPLETE", message: detail, exit_code: 6 });
         }
         let identity_rows = odbc_query(&connection, &format!("SELECT CONVERT(varchar(20), database_id) AS id, CONVERT(varchar(19), create_date, 120) AS created FROM sys.databases WHERE name = {}", tsql_literal(&db)), timeout).unwrap_or_default();
         let identity = identity_rows.first().map(|row| json!({"id": row.get("id"), "created": row.get("created")})).unwrap_or_else(|| json!({}));
-        let recorded = record_restored("sqlserver", &server, &db, &path.to_string_lossy(), &user, &auth, replace, record_extra(None, None, identity.clone()));
+        let recorded = record_restored("sqlserver", &server, &db, &path.to_string_lossy(), &user, &auth, replaced, record_extra(None, None, identity.clone()));
         let mut outcome = set.clone();
         outcome["state"] = final_state;
         outcome["identity"] = identity;
         outcome["recorded"] = Value::Bool(recorded);
+        outcome["replace_mode"] = if replace_mode_value.is_empty() { Value::Null } else { Value::String(replace_mode_value.clone()) };
+        outcome["staged"] = staged_handle.map(Value::String).unwrap_or(Value::Null);
+        outcome["dropped"] = Value::Bool(dropped);
+        outcome["replaced"] = Value::Bool(replaced);
         outcomes.push(outcome);
     }
     let restored_names: Vec<String> = outcomes.iter().filter_map(|outcome| outcome.get("database").and_then(Value::as_str).map(str::to_string)).collect();
@@ -2602,9 +4073,195 @@ fn command_sqlserver_restore(args: &[String]) -> AppResult<Value> {
     result["state"] = first_outcome["state"].clone();
     result["identity"] = first_outcome["identity"].clone();
     result["recorded"] = Value::Bool(all_recorded);
+    result["replace_mode"] = first_outcome["replace_mode"].clone();
+    result["staged"] = first_outcome["staged"].clone();
+    result["dropped"] = first_outcome["dropped"].clone();
+    result["replaced"] = first_outcome["replaced"].clone();
     result["restored_databases"] = json!(restored_names);
     result["databases"] = Value::Array(outcomes);
     Ok(result)
+}
+
+#[cfg(test)]
+mod sql_restore_tests {
+    use super::*;
+
+    fn file(logical: &str, kind: Option<&str>, physical: &str) -> Value {
+        let mut item = json!({"LogicalName": logical, "PhysicalName": physical});
+        if let Some(kind) = kind {
+            item["Type"] = Value::String(kind.into());
+        }
+        item
+    }
+
+    fn targets(moves: &[Value]) -> Vec<String> {
+        moves.iter().map(|item| item.get("target").and_then(Value::as_str).unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn restore_moves_names_single_data_and_log_files() {
+        let files = vec![
+            json!({"LogicalName": "UFDATA", "Type": "D", "Size": 10_485_760i64, "PhysicalName": "D:\\old\\UFDATA.MDF"}),
+            json!({"LogicalName": "UFDATA_Log", "Type": "L", "PhysicalName": "D:\\old\\UFDATA.LDF"}),
+        ];
+        let moves = restore_moves(&files, "UFDATA_001_2024", "D:\\Data\\", "E:/Log");
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0]["logical"], "UFDATA");
+        assert_eq!(moves[0]["type"], "D");
+        assert_eq!(moves[0]["size_mb"], 10.0);
+        assert_eq!(moves[0]["target"], "D:\\Data\\UFDATA_001_2024.mdf");
+        assert_eq!(moves[1]["logical"], "UFDATA_Log");
+        assert_eq!(moves[1]["target"], "E:\\Log\\UFDATA_001_2024_log.ldf");
+    }
+
+    #[test]
+    fn restore_moves_numbers_multiple_data_files() {
+        let files = vec![
+            file("d1", Some("D"), "C:\\old\\a.mdf"),
+            file("d2", Some("D"), "C:\\old\\b.ndf"),
+            file("d3", Some("D"), "C:\\old\\c.ndf"),
+        ];
+        let moves = restore_moves(&files, "App", "C:\\data\\", "C:\\logs");
+        assert_eq!(targets(&moves), vec!["C:\\data\\App.mdf", "C:\\data\\App_2.ndf", "C:\\data\\App_3.ndf"]);
+    }
+
+    #[test]
+    fn restore_moves_numbers_multiple_log_files() {
+        let files = vec![
+            file("l1", Some("L"), "C:\\old\\a.ldf"),
+            file("l2", Some("L"), "C:\\old\\b.ldf"),
+        ];
+        let moves = restore_moves(&files, "App", "C:\\data", "F:\\log\\");
+        assert_eq!(targets(&moves), vec!["F:\\log\\App_log.ldf", "F:\\log\\App_log_2.ldf"]);
+    }
+
+    #[test]
+    fn restore_moves_uses_extension_when_type_missing_or_empty() {
+        let files = vec![
+            file("log1", None, "C:\\old\\x.LDF"),
+            file("data1", Some(""), "C:\\old\\x.MDF"),
+            file("data2", Some(""), "C:\\old\\y.dat"),
+            file("stream", Some("S"), "C:\\old\\fs.bin"),
+            file("orphan", Some("S"), ""),
+        ];
+        let moves = restore_moves(&files, "App", "D:\\data\\", "D:\\data\\");
+        assert_eq!(targets(&moves), vec![
+            "D:\\data\\App_log.ldf",
+            "D:\\data\\App.mdf",
+            "D:\\data\\App_2.ndf",
+            "D:\\data\\App_fs.bin",
+            "D:\\data\\App_file_5",
+        ]);
+        assert_eq!(moves[0]["type"], Value::Null);
+        assert_eq!(moves[1]["type"], "");
+        assert_eq!(moves[3]["type"], "S");
+    }
+
+    #[test]
+    fn restore_moves_replaces_illegal_database_name_characters() {
+        let files = vec![file("data", Some("D"), "C:\\old\\a.mdf")];
+        let moves = restore_moves(&files, "a\\b/c:d*e?f\"g<h>i|j", "D:\\data\\", "");
+        assert_eq!(targets(&moves), vec!["D:\\data\\a_b_c_d_e_f_g_h_i_j.mdf"]);
+    }
+
+    #[test]
+    fn restore_moves_dedupes_targets_case_insensitively() {
+        let files = vec![
+            file("d1", Some("D"), "C:\\old\\a.mdf"),
+            file("d2", Some("D"), "C:\\old\\b.ndf"),
+            file("s1", Some("S"), "C:\\old\\2.NDF"),
+        ];
+        let moves = restore_moves(&files, "App", "D:\\data\\", "D:\\data\\");
+        assert_eq!(targets(&moves), vec!["D:\\data\\App.mdf", "D:\\data\\App_2.ndf", "D:\\data\\App_2_2.NDF"]);
+    }
+
+    #[test]
+    fn norm_server_path_canonicalizes_windows_paths_for_comparison() {
+        assert_eq!(norm_server_path("C:\\Data\\Foo\\\\DB.MDF"), "c:\\data\\foo\\db.mdf");
+        assert_eq!(norm_server_path("C:\\Data\\Foo\\\\DB.MDF"), norm_server_path("c:/data/./foo/../foo/db.mdf"));
+        assert_eq!(norm_server_path("\\\\Server\\Share\\Dir\\File.MDF"), "\\\\server\\share\\dir\\file.mdf");
+        assert_eq!(norm_server_path("relative/Path\\File.mdf"), "relative\\path\\file.mdf");
+        assert_eq!(norm_server_path("C:\\"), "c:");
+    }
+
+    #[test]
+    fn covers_requires_exact_file_match() {
+        let owned: HashSet<String> = ["C:\\data\\App.mdf", "C:\\data\\App_log.ldf"].iter().map(|value| norm_server_path(value)).collect();
+        assert!(covers(&owned, &["c:\\DATA\\app.mdf".to_string(), "C:\\data\\App_log.ldf".to_string()]));
+        assert!(!covers(&owned, &["C:\\data\\App.mdf".to_string(), "C:\\other\\App_2.ndf".to_string()]));
+        assert!(!covers(&HashSet::new(), &["C:\\data\\App.mdf".to_string()]));
+        // 旧库多一个辅助文件：备份虽覆盖了旧库的两个文件，也不能原地覆盖
+        assert!(!covers(&owned, &["C:\\data\\App.mdf".to_string()]));
+        // 重复的落点按去重后的集合比较
+        let single: HashSet<String> = ["C:\\data\\App.mdf"].iter().map(|value| norm_server_path(value)).collect();
+        assert!(covers(&single, &["C:\\data\\App.mdf".to_string(), "c:\\data\\app.MDF".to_string()]));
+    }
+
+    #[test]
+    fn move_aside_renames_owned_targets_and_keeps_other_fields() {
+        let moves = vec![
+            json!({"logical": "data", "type": "D", "size_mb": 1.0, "target": "C:\\data\\App.mdf"}),
+            json!({"logical": "log", "type": "L", "size_mb": 0.5, "target": "C:\\data\\App_log.ldf"}),
+        ];
+        let owned: HashSet<String> = [norm_server_path("c:\\DATA\\app.mdf")].into_iter().collect();
+        let aside = move_aside(&moves, "App", &owned);
+        assert_eq!(targets(&aside), vec!["C:\\data\\App_App.mdf", "C:\\data\\App_log.ldf"]);
+        assert_eq!(aside[0]["logical"], "data");
+        assert_eq!(aside[0]["type"], "D");
+        assert_eq!(aside[0]["size_mb"], 1.0);
+    }
+
+    #[test]
+    fn move_aside_avoids_names_taken_by_other_targets() {
+        let moves = vec![
+            json!({"logical": "data", "target": "C:\\data\\App.mdf"}),
+            json!({"logical": "data2", "target": "C:\\data\\App_App.mdf"}),
+        ];
+        let owned: HashSet<String> = [norm_server_path("C:\\data\\App.mdf")].into_iter().collect();
+        let aside = move_aside(&moves, "App", &owned);
+        assert_eq!(targets(&aside), vec!["C:\\data\\App_App_2.mdf", "C:\\data\\App_App.mdf"]);
+    }
+
+    #[test]
+    fn sql_restore_statement_adds_replace_only_when_requested() {
+        let disk = "DISK = N'C:\\backup\\a.bak'";
+        let moves = vec![
+            ("Data".to_string(), "C:\\data\\App.mdf".to_string()),
+            ("Log".to_string(), "C:\\data\\App_log.ldf".to_string()),
+        ];
+        let plain = sql_restore_statement(disk, "App", 2, &moves, false);
+        assert!(plain.contains("RESTORE DATABASE [App]"));
+        assert!(plain.contains("FROM DISK = N'C:\\backup\\a.bak'"));
+        assert!(plain.contains("FILE = 2"));
+        assert!(plain.contains("MOVE N'Data' TO N'C:\\data\\App.mdf'"));
+        assert!(plain.contains("MOVE N'Log' TO N'C:\\data\\App_log.ldf'"));
+        assert!(plain.contains("STATS = 10"));
+        assert!(!plain.contains("REPLACE"));
+
+        let overwrite = sql_restore_statement(disk, "App", 2, &moves, true);
+        assert_eq!(overwrite.matches("REPLACE").count(), 1);
+        assert!(overwrite.contains(",\n     REPLACE,\n     STATS = 10;"));
+
+        let staged = sql_restore_statement(disk, "App__restoring_0a1b2c", 1, &moves, false);
+        assert!(staged.contains("RESTORE DATABASE [App__restoring_0a1b2c]"));
+        assert!(!staged.contains("REPLACE"));
+    }
+
+    #[test]
+    fn staging_name_matches_format_and_length_cap() {
+        assert_eq!(staging_name("App", "0a1b2c"), "App__restoring_0a1b2c");
+        let long = "库".repeat(130);
+        let staged = staging_name(&long, "abcdef");
+        assert_eq!(staged.chars().count(), 100 + "__restoring_".len() + 6);
+        assert!(staged.chars().take(100).all(|ch| ch == '库'));
+        assert!(staged.ends_with("__restoring_abcdef"));
+        assert_eq!(staged, format!("{}__restoring_abcdef", "库".repeat(100)));
+        for _ in 0..32 {
+            let hex = random_hex6();
+            assert_eq!(hex.len(), 6);
+            assert!(hex.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+        }
+    }
 }
 
 fn command_pg_info(args: &[String]) -> AppResult<Value> {
@@ -2632,24 +4289,27 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
         return command_sqlserver_restore(args);
     }
     let host = arg_value(args, "--host").unwrap_or_else(|| "localhost".into());
-    let port = arg_value(args, "--port").and_then(|value| value.parse::<u16>().ok()).unwrap_or(5432);
+    let port = match arg_value(args, "--port") {
+        Some(raw) => parse_port(&raw)?,
+        None => 5432,
+    };
     let user = arg_value(args, "--user").unwrap_or_else(|| "postgres".into());
     let password = env::var(arg_value(args, "--password-env").unwrap_or_default()).unwrap_or_else(|_| arg_value(args, "--password").unwrap_or_default());
-    let jobs = arg_value(args, "--jobs").and_then(|value| value.parse::<u32>().ok()).unwrap_or(1).max(1);
+    let jobs = match arg_value(args, "--jobs") {
+        Some(raw) => parse_jobs(&raw)?,
+        None => 1,
+    };
     let replace = args.iter().any(|arg| arg == "--replace");
     let yes = args.iter().any(|arg| arg == "--yes");
     let explicit_bin = arg_value(args, "--pg-bin").unwrap_or_default();
     let probe_bin = find_pg_bin(&explicit_bin, 0).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
-    let version_row = pg_scalar(&probe_bin, &host, port, &user, &password, "postgres", "SELECT current_setting('server_version'), current_setting('server_version_num')::int / 10000;").map_err(|error| AppError { code: "PG_CONNECT_FAILED", message: format!("无法连接 PostgreSQL {host}:{port}：{error}"), exit_code: 2 })?;
-    let mut parts = version_row.splitn(2, '|');
-    let server_version = parts.next().unwrap_or("").trim().to_string();
-    let server_major = parts.next().and_then(|value| value.trim().parse::<u8>().ok()).unwrap_or_else(|| server_version.split('.').next().and_then(|value| value.parse::<u8>().ok()).unwrap_or(0));
+    let (server_major, server_version) = pg_server_version(&probe_bin, &host, port, &user, &password)?;
     let bin = find_pg_bin(&explicit_bin, server_major).ok_or_else(|| AppError { code: "PG_TOOLS_MISSING", message: PG_TOOLS_MISSING_HINT.into(), exit_code: 2 })?;
     let archive = pg_archive_info(&bin, &path).map_err(|error| AppError { code: "PG_ARCHIVE_UNREADABLE", message: error, exit_code: 2 })?;
     let archive_db = archive.get("source_db").and_then(Value::as_str).unwrap_or("");
     let db_name = arg_value(args, "--db-name").filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if archive_db.is_empty() { path.file_stem().and_then(|value| value.to_str()).unwrap_or("restored").to_string() } else { archive_db.to_string() });
     let database = pg_database_name(&db_name).map_err(|error| AppError::input(format!("数据库名不合法：{error}")))?;
-    let existing = pg_database_state(&bin, &host, port, &user, &password, &database).map_err(|error| AppError { code: "PG_QUERY_FAILED", message: error, exit_code: 2 })?;
+    let existing = pg_database_state(&bin, &host, port, &user, &password, &database).map_err(|error| pg_failure(&error, &host, port, &user, 0))?;
     let command = pg_restore_command(&bin, &host, port, &user, &database, jobs, &path);
     let mut warnings = Vec::new();
     if let Some(version) = archive.get("source_version").and_then(Value::as_str).filter(|value| !value.is_empty()) {
@@ -2675,6 +4335,8 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
         "exists": existing.is_some(),
         "existing": existing.clone(),
         "replace": replace && existing.is_some(),
+        // 覆盖一律走 staged：先还原到临时库，核对成功后才替换旧库
+        "replace_mode": if replace && existing.is_some() { Value::String("staged".into()) } else { Value::Null },
         "jobs": jobs,
         "pg_bin": bin.to_string_lossy(),
         "archive": archive,
@@ -2695,25 +4357,137 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
     if existing.is_some() && !replace {
         return Err(AppError { code: "PG_DATABASE_EXISTS", message: format!("目标库 {database} 已存在；如确认覆盖请加 --replace。"), exit_code: 2 });
     }
-    let psql = bin.join("psql.exe");
-    if existing.is_some() {
-        let sql = format!("DROP DATABASE {} WITH (FORCE);", pg_quote_ident(&database));
-        let args = psql_args(&bin, &host, port, &user, "postgres", &sql);
-        let (code, out, err) = run_tool(&psql, &args[1..], &password).map_err(|error| AppError::internal(error))?;
-        if code != 0 {
-            return Err(AppError { code: "PG_RESTORE_FAILED", message: format!("删除旧库失败：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+    let started = std::time::Instant::now();
+    let planned_oid = existing.as_ref().and_then(|value| value.get("oid")).and_then(Value::as_u64);
+    let old_untouched_note = if existing.is_some() { format!("原来的同名库 {database} 没有被改动。") } else { String::new() };
+    // 目标库已存在且授权覆盖：先还原到临时库，核对成功后才删除旧库并改名，中途失败旧库原样保留。
+    let staged = if existing.is_some() {
+        match pg_staging_name(&bin, &host, port, &user, &password, &database) {
+            Ok(name) => Some(name),
+            Err(error) => {
+                return Err(AppError {
+                    code: error.code,
+                    message: format!("{old_untouched_note}还没来得及建任何库。\n{}", error.message),
+                    exit_code: error.exit_code,
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let target = staged.clone().unwrap_or_else(|| database.clone());
+    let create_sql = format!("CREATE DATABASE {} TEMPLATE template0;", pg_quote_ident(&target));
+    if let Err(error) = pg_sql(&bin, &host, port, &user, &password, "postgres", &create_sql) {
+        let present = pg_database_present(&bin, &host, port, &user, &password, &target);
+        let note = pg_stage_note("create", &target, false, present);
+        return Err(AppError { code: error.code, message: format!("{old_untouched_note}{note}{}", error.message), exit_code: error.exit_code });
+    }
+    let mut restore_argv = vec![bin.join("pg_restore.exe").to_string_lossy().to_string()];
+    restore_argv.extend(pg_restore_command(&bin, &host, port, &user, &target, jobs, &path));
+    let launching_note = pg_launch_note(&database, &target, staged.is_some());
+    let log_path = pg_restore_log_path(&path);
+    let mut log_file = match pg_write_log_header(&log_path, &restore_argv) {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(AppError {
+                code: "PG_LOG_UNWRITABLE",
+                message: format!("{launching_note}无法写还原日志 {}：{error}", log_path.display()),
+                exit_code: 2,
+            });
+        }
+    };
+    let restore_program = bin.join("pg_restore.exe");
+    let (code, out, err) = match run_tool(&restore_program, &restore_argv[1..], &password) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(AppError { code: "PG_TOOLS_MISSING", message: format!("{launching_note}{error}"), exit_code: 2 });
+        }
+    };
+    let log_write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        log_file.write_all(out.as_bytes())?;
+        if !out.is_empty() && !out.ends_with('\n') && !err.is_empty() {
+            log_file.write_all(b"\n")?;
+        }
+        log_file.write_all(err.as_bytes())?;
+        log_file.flush()
+    })();
+    if let Err(error) = log_write {
+        return Err(AppError {
+            code: "PG_LOG_UNWRITABLE",
+            message: format!("{old_untouched_note}无法写还原日志 {}：{error}", log_path.display()),
+            exit_code: 2,
+        });
+    }
+    let mut error_samples: Vec<String> = Vec::new();
+    let mut error_count: u32 = 0;
+    let mut warning_count: u32 = 0;
+    for line in out.lines().chain(err.lines()) {
+        if line.contains("pg_restore: error:") {
+            error_count += 1;
+            if error_samples.len() < 10 {
+                error_samples.push(line.trim().to_string());
+            }
+        } else if line.contains("pg_restore: warning:") {
+            warning_count += 1;
         }
     }
-    let create_sql = format!("CREATE DATABASE {} TEMPLATE template0;", pg_quote_ident(&database));
-    let create_args = psql_args(&bin, &host, port, &user, "postgres", &create_sql);
-    let (code, out, err) = run_tool(&psql, &create_args[1..], &password).map_err(|error| AppError::internal(error))?;
-    if code != 0 {
-        return Err(AppError { code: "PG_CREATE_DB_FAILED", message: format!("创建目标库失败：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+    let duration_sec = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let mut tables: Option<u64> = None;
+    let mut size = String::new();
+    let mut verified = false;
+    let mut verify_error = String::new();
+    let tables_sql = "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema');";
+    let size_sql = format!("SELECT pg_catalog.pg_size_pretty(pg_catalog.pg_database_size({}));", pg_quote_literal(&target));
+    let verify = (|| -> Result<(u64, String), String> {
+        let tables_text = pg_sql(&bin, &host, port, &user, &password, &target, tables_sql).map_err(|error| error.message)?;
+        let tables = tables_text.trim().parse::<u64>().map_err(|_| format!("表数不是整数：{tables_text}"))?;
+        let size = pg_sql(&bin, &host, port, &user, &password, &target, &size_sql).map_err(|error| error.message)?;
+        Ok((tables, size))
+    })();
+    match verify {
+        Ok((count, pretty_size)) => {
+            tables = Some(count);
+            size = pretty_size;
+            verified = true;
+        }
+        Err(error) => {
+            let first_line = error.lines().next().unwrap_or("").chars().take(200).collect::<String>();
+            verify_error = if first_line.is_empty() { "核对查询失败".to_string() } else { first_line };
+        }
     }
-    let restore_args = pg_restore_command(&bin, &host, port, &user, &database, jobs, &path);
-    let (code, out, err) = run_tool(&bin.join("pg_restore.exe"), &restore_args, &password).map_err(|error| AppError::internal(error))?;
+    if !verify_error.is_empty() && staged.is_some() && code == 0 {
+        let staged_name = staged.clone().unwrap_or_default();
+        return Err(AppError {
+            code: "RESTORE_VERIFY_FAILED",
+            message: format!(
+                "pg_restore 已正常结束，但没能核对临时库 {staged_name} 里的还原结果（{verify_error}）。\n原来的同名库 {database} 没有被改动，没有数据丢失；新还原的数据在临时库 {staged_name} 里。\n连接恢复后确认临时库无误，再执行下面两行完成，不必重新还原（旧库不需要覆盖时，把临时库改成别的名字即可）：\n{}\nALTER DATABASE {} RENAME TO {};\n",
+                pg_drop_line(&database, server_major), pg_quote_ident(&staged_name), pg_quote_ident(&database)
+            ),
+            exit_code: 6,
+        });
+    }
     if code != 0 {
-        return Err(AppError { code: "PG_RESTORE_FAILED", message: format!("pg_restore 失败（退出码 {code}）：{}", if err.trim().is_empty() { out } else { err }), exit_code: 2 });
+        if let Some(staged_name) = &staged {
+            pg_drop_staged(&bin, &host, port, &user, &password, staged_name, server_major);
+        }
+        let mut message = format!("pg_restore 返回 {code}：{error_count} 个错误、{warning_count} 个警告。");
+        if let Some(staged_name) = &staged {
+            message.push_str(&format!("这次是先还原到临时库 {staged_name}：原来的同名库 {database} 没有被改动，没有数据丢失（半成品临时库已尝试删除）。"));
+        } else {
+            message.push_str(&format!("数据库 {database} 已创建但可能不完整，请先检查再用。"));
+        }
+        message.push_str(&format!("\n日志：{}", log_path.display()));
+        if !error_samples.is_empty() {
+            message.push('\n');
+            message.push_str(&error_samples.iter().take(3).cloned().collect::<Vec<_>>().join("\n"));
+        }
+        return Err(AppError { code: "PG_RESTORE_FAILED", message, exit_code: 2 });
+    }
+    let mut dropped = false;
+    if let Some(staged_name) = &staged {
+        pg_swap_staged(&bin, &host, port, &user, &password, &database, staged_name, server_major, planned_oid)?;
+        dropped = true;
     }
     let oid_sql = format!("SELECT oid FROM pg_catalog.pg_database WHERE datname = {};", pg_quote_literal(&database));
     let oid = pg_scalar(&bin, &host, port, &user, &password, "postgres", &oid_sql).unwrap_or_default().trim().to_string();
@@ -2721,13 +4495,26 @@ fn command_restore(args: &[String]) -> AppResult<Value> {
     let comment_sql = format!("COMMENT ON DATABASE {} IS {};", pg_quote_ident(&database), pg_quote_literal(&marker));
     let marked = pg_scalar(&bin, &host, port, &user, &password, "postgres", &comment_sql).is_ok();
     let identity = json!({"oid": if oid.is_empty() { Value::Null } else { Value::String(oid) }, "marker": if marked { Value::String(marker) } else { Value::Null }});
-    let recorded = record_restored("postgresql", &format!("{host}:{port}"), &database, &path.to_string_lossy(), &user, "", replace, record_extra(Some(&host), Some(port), identity.clone()));
+    let recorded = record_restored("postgresql", &format!("{host}:{port}"), &database, &path.to_string_lossy(), &user, "", dropped, record_extra(Some(&host), Some(port), identity.clone()));
     let mut result = plan;
     result["executed"] = Value::Bool(true);
     result["action"] = Value::String("pg_restore".into());
     result["ok"] = Value::Bool(true);
     result["identity"] = identity;
     result["recorded"] = Value::Bool(recorded);
+    result["log"] = Value::String(log_path.to_string_lossy().to_string());
+    result["error_count"] = json!(error_count);
+    result["warning_count"] = json!(warning_count);
+    result["errors"] = json!(error_samples.iter().take(5).cloned().collect::<Vec<_>>());
+    result["tables"] = tables.map(Value::from).unwrap_or(Value::Null);
+    result["size"] = Value::String(size);
+    result["verified"] = Value::Bool(verified);
+    result["duration_sec"] = json!(duration_sec);
+    result["staged"] = staged.clone().map(Value::String).unwrap_or(Value::Null);
+    result["dropped"] = Value::Bool(dropped);
+    if !verify_error.is_empty() {
+        result["verify_error"] = Value::String(verify_error);
+    }
     if !out.trim().is_empty() {
         result["output"] = Value::String(out.trim().chars().take(4000).collect::<String>());
     }

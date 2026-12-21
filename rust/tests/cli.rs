@@ -165,6 +165,54 @@ fn ba_gzip_creates_bak() {
     assert!(output_dir.join("x_extracted/x.bak").is_file());
 }
 
+#[test]
+fn tar_named_tar_but_gzip_is_detected_by_magic() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("plain.tar");
+    make_tar_gz(&archive_path, b"dump");
+    let output_dir = dir.path().join("out");
+    fs::create_dir_all(&output_dir).unwrap();
+    let value = run(&["tar", "--path", archive_path.to_str().unwrap(), "--out", output_dir.to_str().unwrap()]);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["dump_files"].as_array().unwrap().len(), 1);
+    assert!(output_dir.join("nested/x.dump").is_file());
+    let logs: Vec<&str> = value["logs"].as_array().unwrap().iter().map(|line| line.as_str().unwrap()).collect();
+    assert_eq!(logs[0], "文件头是 gzip 压缩包，已按压缩包解开", "{logs:?}");
+}
+
+#[test]
+fn tar_gz_name_with_plain_tar_inside_is_rejected_with_a_clear_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    fs::write(source_dir.path().join("x.dump"), b"dump").unwrap();
+    let archive_path = dir.path().join("fake.tar.gz");
+    let mut builder = tar::Builder::new(fs::File::create(&archive_path).unwrap());
+    builder.append_dir_all("nested", source_dir.path()).unwrap();
+    builder.finish().unwrap();
+    let output_dir = dir.path().join("out");
+    fs::create_dir_all(&output_dir).unwrap();
+    let (status, value) = run_status_with_env(&["tar", "--path", archive_path.to_str().unwrap(), "--out", output_dir.to_str().unwrap()], &[]);
+    assert_eq!(status.code(), Some(2), "{value}");
+    assert_eq!(value["ok"], false);
+    assert!(value["error"]["message"].as_str().unwrap().contains("文件头不是 gzip"), "{value}");
+    assert!(!output_dir.join("nested").exists(), "拒绝时不应该解出任何文件");
+}
+
+#[test]
+fn ba_logs_one_diagnostic_line_per_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.ba_");
+    write_gzip(&path, b"backup bytes");
+    let output_dir = dir.path().join("out");
+    fs::create_dir_all(&output_dir).unwrap();
+    let value = run(&["ba", "--path", path.to_str().unwrap(), "--out", output_dir.to_str().unwrap()]);
+    assert_eq!(value["ok"], true);
+    let logs: Vec<String> = value["logs"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_string()).collect();
+    let diagnostic: Vec<&String> = logs.iter().filter(|line| line.starts_with("  x.bak：")).collect();
+    assert_eq!(diagnostic.len(), 1, "{logs:?}");
+    assert!(diagnostic[0].contains("未识别 SQL Server 版本（—），"), "{diagnostic:?}");
+}
+
 /// fixtures/multi_year_set.ba_ 里“账套备份/”下的文件及其内容（`.txt` 解压后按规则补了 `.bak`）；生成方式见 fixtures/README.md。
 fn multi_year_fixture_files() -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = [2015, 2016, 2017]

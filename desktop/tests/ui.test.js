@@ -81,7 +81,7 @@ function createElement(tag) {
 }
 
 const BOOTSTRAP = {
-  app_version: () => "0.2.7",
+  app_version: () => "0.2.8",
   load_settings: () => "{}",
   restored_list: () => '{"records":[]}',
   initial_files: () => [],
@@ -1034,4 +1034,253 @@ test("记住密码: 启动时按已保存的设置回填开关和密码；主程
   assert.strictEqual(h.el("password").value, "Sql#secret-1");
   assert.strictEqual(h.el("remember-pg-password").checked, true);
   assert.strictEqual(h.el("pg-password").value, "");
+});
+
+// ── 回归：单文件流程里用户拒绝 / 取消后状态为「已取消」────────────────────
+test("单文件 BAK: 用户拒绝读取/确认还原时状态为已取消，不再显示完成", async () => {
+  const bak = "C:\\data\\a.bak";
+  const plainPlan = { ok: true, server: "SRV", database: "DB", exists: false, databases: [{ database: "DB", position: 1, exists: false }], warnings: [] };
+  const existsPlan = { ok: true, server: "SRV", database: "DB", exists: true, databases: [{ database: "DB", position: 1, exists: true }], warnings: [] };
+  const makeHandlers = (plan) => ({
+    run_action: () => JSON.stringify({ ok: true, action: "inspect", format: "MSSQLBAK", version: "2019", backup_type: "FULL", logs: [] }),
+    run_header: () => JSON.stringify({
+      summary: { database: "DB", backup_type: "FULL", server: "SRV", backup_start: "2020-01-01", software: "SQL 2019" },
+      files: [],
+      backup_count: 1,
+    }),
+    run_restore: () => JSON.stringify(plan),
+  });
+
+  // 读取备份头后拒绝「是否直接还原到数据库服务器」
+  const h1 = loadMain({ handlers: makeHandlers(plainPlan), confirmAnswers: [true, false] });
+  await flushTicks();
+  h1.app.setInputFiles([bak]);
+  await h1.app.executeFlow();
+  assert.strictEqual(h1.cmdCalls("run_header").length, 1);
+  assert.strictEqual(h1.cmdCalls("run_restore").length, 0);
+  assert.strictEqual(h1.el("status").textContent, "已取消");
+  assert.ok(h1.confirms[1].startsWith("是否直接还原到数据库服务器？"));
+
+  // 生成方案后拒绝「确定要还原吗」
+  const h2 = loadMain({ handlers: makeHandlers(plainPlan), confirmAnswers: [false, true, false] });
+  await flushTicks();
+  h2.app.setInputFiles([bak]);
+  await h2.app.executeFlow();
+  assert.strictEqual(h2.cmdCalls("run_restore").filter((call) => call.args.yes === true).length, 0);
+  assert.strictEqual(h2.el("status").textContent, "已取消");
+  assert.ok(h2.el("result").textContent.includes("备份集：1 个"));
+
+  // 目标库已存在时拒绝覆盖
+  const h3 = loadMain({ handlers: makeHandlers(existsPlan), confirmAnswers: [false, true, false] });
+  await flushTicks();
+  h3.app.setInputFiles([bak]);
+  await h3.app.executeFlow();
+  assert.strictEqual(h3.cmdCalls("run_restore").filter((call) => call.args.yes === true).length, 0);
+  assert.strictEqual(h3.el("status").textContent, "已取消");
+  assert.ok(h3.confirms[2].includes("继续会用备份覆盖它们"));
+});
+
+test("单文件 BAK: 不是 SQL Server 备份时状态为失败而非完成", async () => {
+  const bak = "C:\\data\\a.bak";
+  const h = loadMain({
+    handlers: { run_action: () => JSON.stringify({ ok: true, action: "inspect", format: "unknown", hints: ["未知签名"], logs: [] }) },
+  });
+  await flushTicks();
+  h.app.setInputFiles([bak]);
+  await h.app.executeFlow();
+  assert.strictEqual(h.cmdCalls("run_header").length, 0);
+  assert.strictEqual(h.el("status").textContent, "失败");
+  assert.ok(h.alerts.some((message) => message.includes("不是 SQL Server 备份")));
+});
+
+test("单个 PostgreSQL 归档: 各拒绝 / 取消返回点状态均为已取消", async () => {
+  const dump = "C:\\data\\a.dump";
+  const info = () => JSON.stringify({ archive: { source_db: "db_a", source_version: "15", size_mb: 1 } });
+  const plan = (exists) => ({
+    ok: true, database: "db_a", host: "localhost", port: 5432, user: "postgres",
+    server_version: "15", exists, replace: false, warnings: [],
+  });
+
+  // 拒绝直接还原
+  const h1 = loadMain({ handlers: { run_pg_info: info }, confirmAnswers: [false] });
+  await flushTicks();
+  h1.app.setInputFiles([dump]);
+  await h1.app.executeFlow();
+  assert.strictEqual(h1.el("status").textContent, "已取消");
+  assert.ok(h1.el("result").textContent.includes("手动还原可执行"));
+  assert.strictEqual(h1.cmdCalls("run_restore").length, 0);
+
+  // 取消目标数据库名输入框
+  const h2 = loadMain({ handlers: { run_pg_info: info }, confirmAnswers: [true], promptAnswers: [null] });
+  await flushTicks();
+  h2.app.setInputFiles([dump]);
+  await h2.app.executeFlow();
+  assert.strictEqual(h2.el("status").textContent, "已取消");
+  assert.strictEqual(h2.cmdCalls("run_restore").length, 0);
+
+  // 生成方案后拒绝最终确认
+  const h3 = loadMain({
+    handlers: { run_pg_info: info, run_restore: () => JSON.stringify(plan(false)) },
+    confirmAnswers: [true, false],
+    promptAnswers: ["db_a"],
+  });
+  await flushTicks();
+  h3.app.setInputFiles([dump]);
+  await h3.app.executeFlow();
+  assert.strictEqual(h3.el("status").textContent, "已取消");
+  assert.strictEqual(h3.cmdCalls("run_restore").length, 1);
+  assert.strictEqual(h3.cmdCalls("run_restore").filter((call) => call.args.yes === true).length, 0);
+
+  // 目标库已存在时拒绝覆盖
+  const h4 = loadMain({
+    handlers: { run_pg_info: info, run_restore: () => JSON.stringify(plan(true)) },
+    confirmAnswers: [true, false],
+    promptAnswers: ["db_a"],
+  });
+  await flushTicks();
+  h4.app.setInputFiles([dump]);
+  await h4.app.executeFlow();
+  assert.strictEqual(h4.el("status").textContent, "已取消");
+  assert.strictEqual(h4.el("result").textContent.includes("覆盖方式"), false);
+  assert.strictEqual(h4.cmdCalls("run_restore").filter((call) => call.args.yes === true).length, 0);
+});
+
+// ── 回归：XML 失败与「无需拆分」的界面承接 ────────────────────────────────
+test("XML 单文件: sidecar 失败时状态失败、弹窗与结果区含错误 message", async () => {
+  const file = "C:\\data\\bad.xml";
+  const failure = JSON.stringify({ ok: false, error: { code: "XML_CONVERT", message: "转码失败：无法解析 XML" } });
+  const h = loadMain({
+    handlers: {
+      expand_input_paths: (args) => args.paths,
+      run_action: () => { throw failure; },
+    },
+  });
+  await flushTicks();
+  await h.app.handleIncomingFiles([file]);
+  await flushTicks();
+  assert.strictEqual(h.el("status").textContent, "失败");
+  assert.strictEqual(h.el("result").textContent, "转码失败：无法解析 XML");
+  assert.ok(h.alerts.some((message) => message.includes("转码失败：无法解析 XML")));
+});
+
+test("XML 批量: 失败条目显示 ✗、状态部分失败、弹窗失败数正确；无需拆分仍显示 ✓ … 无需拆分", async () => {
+  const good = "C:\\data\\good.xml";
+  const bad = "C:\\data\\bad.xml";
+  const batch = {
+    ok: false,
+    error: { code: "XML_BATCH_FAILED", message: "1 个文件失败" },
+    action: "batch",
+    type: "xml",
+    total: 2,
+    succeeded: 1,
+    failed: 1,
+    out: null,
+    results: [
+      {
+        path: good,
+        ok: true,
+        result: { ok: true, action: "xml", folder: "C:\\data", converted_folder: null, split_folder: null, split_files: [], copied_files: [], non_utf8: [], logs: ["无需拆分"] },
+      },
+      { path: bad, ok: false, error: { code: "XML_PARSE", message: "转码失败：非法字符" } },
+    ],
+    logs: [],
+    folders: [],
+  };
+  const h = loadMain({
+    handlers: {
+      expand_input_paths: (args) => args.paths,
+      run_batch: () => JSON.stringify(batch),
+    },
+  });
+  await flushTicks();
+  await h.app.handleIncomingFiles([good, bad]);
+  await flushTicks();
+  await h.app.executeFlow();
+  const text = h.el("result").textContent;
+  assert.ok(text.includes("✓ good.xml：无需拆分"));
+  assert.ok(text.includes("✗ bad.xml：转码失败：非法字符"));
+  assert.strictEqual(h.el("status").textContent, "部分失败");
+  assert.ok(h.alerts.some((message) => message.includes("共 2 个：成功 1，失败 1")));
+  assert.ok(h.alerts.some((message) => message.includes("✗ bad.xml：转码失败：非法字符")));
+});
+
+// ── 回归：还原脚本落盘路径与保存结果提示 ──────────────────────────────────
+test("读取备份头: 传入 scriptOut=<备份>.restore.sql，结果区追加还原脚本已保存 / 未能保存", async () => {
+  const bak = "C:\\data\\a.bak";
+  const inspect = () => JSON.stringify({ ok: true, action: "inspect", format: "MSSQLBAK", version: "2019", backup_type: "FULL", logs: [] });
+  const header = (extra) => JSON.stringify({
+    summary: { database: "DB", backup_type: "FULL", server: "SRV", backup_start: "2020-01-01", software: "SQL 2019" },
+    files: [],
+    backup_count: 1,
+    script_text: "-- 还原脚本",
+    ...extra,
+  });
+
+  const h = loadMain({
+    handlers: { run_action: inspect, run_header: () => header({ script: "C:\\data\\a.bak.restore.sql" }) },
+    confirmAnswers: [true, false],
+  });
+  await flushTicks();
+  h.app.setInputFiles([bak]);
+  await h.app.executeFlow();
+  const headerCalls = h.cmdCalls("run_header");
+  assert.strictEqual(headerCalls.length, 1);
+  assert.strictEqual(headerCalls[0].args.scriptOut, bak + ".restore.sql");
+  assert.ok(h.el("result").textContent.includes("还原脚本已保存：C:\\data\\a.bak.restore.sql"));
+  assert.ok(h.el("extra").children[0].textContent.includes("-- 还原脚本"));
+  assert.strictEqual(h.el("status").textContent, "已取消");
+
+  const hError = loadMain({
+    handlers: { run_action: inspect, run_header: () => header({ script_error: "写入脚本失败：拒绝访问" }) },
+    confirmAnswers: [true, false],
+  });
+  await flushTicks();
+  hError.app.setInputFiles([bak]);
+  await hError.app.executeFlow();
+  assert.strictEqual(hError.cmdCalls("run_header")[0].args.scriptOut, bak + ".restore.sql");
+  assert.ok(hError.el("result").textContent.includes("还原脚本未能保存：写入脚本失败：拒绝访问"));
+  assert.ok(!hError.el("result").textContent.includes("还原脚本已保存"));
+
+  const hNone = loadMain({
+    handlers: { run_action: inspect, run_header: () => header({}) },
+    confirmAnswers: [true, false],
+  });
+  await flushTicks();
+  hNone.app.setInputFiles([bak]);
+  await hNone.app.executeFlow();
+  assert.ok(!hNone.el("result").textContent.includes("还原脚本"));
+});
+
+// ── 回归：方案展示的覆盖方式 ──────────────────────────────────────────────
+test("showPlan: replace_mode 为 in-place / staged 时显示对应覆盖方式，缺省或未知值不显示", async () => {
+  const bak = "C:\\data\\a.bak";
+  const run = async (replaceMode) => {
+    const plan = {
+      ok: true, server: "SRV", database: "DB", exists: false,
+      databases: [{ database: "DB", position: 1, exists: false }], warnings: [],
+      ...(replaceMode === undefined ? {} : { replace_mode: replaceMode }),
+    };
+    const h = loadMain({
+      handlers: {
+        run_action: () => JSON.stringify({ ok: true, action: "inspect", format: "MSSQLBAK", version: "2019", backup_type: "FULL", logs: [] }),
+        run_restore: () => JSON.stringify(plan),
+      },
+      confirmAnswers: [false, true, false],
+    });
+    await flushTicks();
+    h.app.setInputFiles([bak]);
+    await h.app.executeFlow();
+    return h.el("result").textContent;
+  };
+
+  const inPlace = await run("in-place");
+  assert.ok(inPlace.includes("覆盖方式：带 REPLACE 原地覆盖同名库现有的文件"));
+  const staged = await run("staged");
+  assert.ok(staged.includes("覆盖方式：先把备份还原成临时库，成功后再删除同名库并改名"));
+  const missing = await run(undefined);
+  assert.ok(!missing.includes("覆盖方式"));
+  const nullValue = await run(null);
+  assert.ok(!nullValue.includes("覆盖方式"));
+  const unknown = await run("other");
+  assert.ok(!unknown.includes("覆盖方式"));
 });

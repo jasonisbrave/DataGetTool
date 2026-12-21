@@ -335,6 +335,8 @@ function showPlan(plan) {
   if (plan.backup_type) lines.push(`备份类型：${plan.backup_type}`);
   if (plan.data_dir) lines.push(`数据目录：${plan.data_dir}`);
   if (plan.log_dir) lines.push(`日志目录：${plan.log_dir}`);
+  if (plan.replace_mode === "in-place") lines.push("覆盖方式：带 REPLACE 原地覆盖同名库现有的文件");
+  else if (plan.replace_mode === "staged") lines.push("覆盖方式：先把备份还原成临时库，成功后再删除同名库并改名");
   sets.forEach((item, index) => {
     const position = item.position != null ? `Position ${item.position}，` : "";
     lines.push(`${index + 1}. ${item.database || "未知"}（${position}${item.exists ? "已存在" : "不存在"}）`);
@@ -394,10 +396,15 @@ function summarizeOutcome(result) {
   ];
   if (result.server_version) lines.push(`服务器版本：${result.server_version}`);
   if (result.server) lines.push(`实例：${result.server}`);
+  if (result.verified === false) lines.push(`结果核对：未完成（${result.verify_error || "原因未知"}）`);
   if (result.state) lines.push(`状态：${typeof result.state === "string" ? result.state : (result.state.state_desc || result.state)}`);
   (result.warnings || []).forEach((warning) => lines.push(`提示：${warning}`));
   if (result.statement) lines.push("", result.statement);
   return lines.join("\n");
+}
+
+function markCancelled() {
+  $("status").textContent = "已取消";
 }
 
 async function executeFlow() {
@@ -590,6 +597,7 @@ async function flowBak(path) {
   const format = inspected.format || "unknown";
   if (format === "unknown") {
     alert(`不是 SQL Server 备份\n\n${(inspected.hints || [])[0] || "无法识别文件格式"}`);
+    $("status").textContent = "失败";
     return;
   }
   const needsQuery = format === "MSSQLBAK" || (format === "MTF" && !inspected.version_code);
@@ -606,13 +614,16 @@ async function flowBak(path) {
     if (entries.length > 1) {
       selection = await chooseBackupSets(entries);
       if (selection === undefined) {
-        $("status").textContent = "已取消";
+        markCancelled();
         return;
       }
-      $("result").textContent = `${headerSummaryLines(header).join("\n")}\n${describeSelection(selection, entries)}`;
+      $("result").textContent = [...headerSummaryLines(header), ...headerScriptLines(header), describeSelection(selection, entries)].join("\n");
     }
   }
-  if (!confirm("是否直接还原到数据库服务器？\n\n将先读取备份头生成方案，再由你确认后执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015）。\n连接信息使用「SQL Server / PostgreSQL 设置」中的配置。")) return;
+  if (!confirm("是否直接还原到数据库服务器？\n\n将先读取备份头生成方案，再由你确认后执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015）。\n连接信息使用「SQL Server / PostgreSQL 设置」中的配置。")) {
+    markCancelled();
+    return;
+  }
   await flowSqlRestore(path, selection);
 }
 
@@ -646,6 +657,13 @@ function headerSummaryLines(result) {
   return lines;
 }
 
+function headerScriptLines(result) {
+  const lines = [];
+  if (result.script) lines.push(`还原脚本已保存：${result.script}`);
+  if (result.script_error) lines.push(`还原脚本未能保存：${result.script_error}`);
+  return lines;
+}
+
 async function fetchHeader(path) {
   try {
     const raw = await invoke("run_header", {
@@ -657,6 +675,7 @@ async function fetchHeader(path) {
       dbName: "",
       dataDir: "",
       logDir: "",
+      scriptOut: path + ".restore.sql",
     });
     return { ok: true, result: JSON.parse(raw) };
   } catch (error) {
@@ -676,7 +695,7 @@ async function flowHeader(path) {
     return null;
   }
   const result = response.result;
-  $("result").textContent = headerSummaryLines(result).join("\n");
+  $("result").textContent = [...headerSummaryLines(result), ...headerScriptLines(result)].join("\n");
   $("extra").innerHTML = "";
   if (result.script_text) {
     const block = document.createElement("pre");
@@ -720,7 +739,7 @@ async function flowSqlRestore(path, selection) {
     const entries = planSets(plan);
     const chosen = await chooseBackupSets(entries);
     if (chosen === undefined) {
-      $("status").textContent = "已取消";
+      markCancelled();
       return;
     }
     selection = chosen;
@@ -734,11 +753,17 @@ async function flowSqlRestore(path, selection) {
       `实例上已有数据库：${detail}。\n\n` +
       "继续会用备份覆盖它们，原有数据无法恢复。\n确定覆盖吗？"
     );
-    if (!overwrite) return;
+    if (!overwrite) {
+      markCancelled();
+      return;
+    }
     plan = await sqlRestoreCall(path, true, false, positionsOf(selection));
     showPlan(plan);
   }
-  if (!confirmSqlPlan(plan)) return;
+  if (!confirmSqlPlan(plan)) {
+    markCancelled();
+    return;
+  }
   $("status").textContent = "正在还原";
   const outcome = await sqlRestoreCall(path, Boolean(plan.replace), true, positionsOf(selection));
   $("result").textContent = summarizeOutcome(outcome);
@@ -793,30 +818,46 @@ async function flowDump() {
     const port = $("pg-port").value.trim() || "5432";
     const user = $("pg-user").value.trim() || "postgres";
     $("result").textContent = lines.join("\n") + `\n\n未选择直接还原。手动还原可执行（目标库需先建好）：\n\npg_restore -h ${host} -p ${port} -U ${user} -d <目标库> --no-owner --no-privileges "${state.path}"`;
+    markCancelled();
     alert("PostgreSQL dump\n\n未选择直接还原。如需直接还原，重新执行并在提示中选择「确定」。");
     return;
   }
   const input = prompt("目标数据库名（留空使用归档中的库名）：", archive.source_db || "");
-  if (input === null) return;
+  if (input === null) {
+    markCancelled();
+    return;
+  }
   const dbName = input.trim();
   let plan = await pgRestoreCall(state.path, dbName, false, false);
   showPlan(plan);
   if (plan.exists) {
     const overwrite = confirm(
       `服务器上已有数据库 ${plan.database}。\n\n` +
-      "继续会先删除这个已有的库（会断开连接到它的会话），再用备份重新还原；原有数据无法恢复，若之后还原失败，原库也不会自动恢复。\n确定覆盖吗？"
+      "继续会先把备份还原成一个临时库，核对成功后才删除这个已有的库（会断开连接到它的会话）并改名顶替；还原中途失败时原库保持不变。替换完成后原有数据无法恢复。\n确定覆盖吗？"
     );
-    if (!overwrite) return;
+    if (!overwrite) {
+      markCancelled();
+      return;
+    }
     plan = await pgRestoreCall(state.path, dbName, true, false);
     showPlan(plan);
   }
-  if (!confirmPgPlan(plan, archive, state.path)) return;
+  if (!confirmPgPlan(plan, archive, state.path)) {
+    markCancelled();
+    return;
+  }
   $("status").textContent = "正在还原";
   const outcome = await pgRestoreCall(state.path, dbName, Boolean(plan.replace), true);
   $("result").textContent = summarizeOutcome(outcome);
   $("extra").innerHTML = "";
   if (outcome.recorded) await refreshRestored();
-  alert(`还原完成\n数据库 ${outcome.database} 已还原到 ${plan.host}:${plan.port}。`);
+  if (outcome.verified === false) {
+    // 后端 ok:true 但核对没做成（例如核对时连接断了）：不能报"还原完成"，如实说清楚数据在哪
+    const where = outcome.staged ? `\n新数据在临时库 ${outcome.staged} 里，原来的同名库没有改动。` : "";
+    alert(`pg_restore 已结束，但结果没有核对完\n数据库 ${outcome.database} 已还原到 ${plan.host}:${plan.port}。${where}\n\n核对没有完成的原因：${outcome.verify_error || "未知"}\n请检查数据库和还原日志后再决定是否可用。`);
+  } else {
+    alert(`还原完成\n数据库 ${outcome.database} 已还原到 ${plan.host}:${plan.port}。`);
+  }
 }
 
 async function flowBakBatch(paths) {
@@ -875,7 +916,7 @@ async function flowBakBatch(paths) {
     "下一步先连接实例为每个备份生成还原方案（只读，不改动任何数据库），再由你统一确认后才会执行；若为多年度账套备份，会逐年度还原为对应的数据库（如 UFDATA_003_2015），也可以只勾选其中几个年度。\n" +
     "连接信息使用「SQL Server / PostgreSQL 设置」中的配置。"
   )) {
-    $("status").textContent = "已取消";
+    markCancelled();
     return;
   }
   for (let index = 0; index < valid.length; index++) {
@@ -896,7 +937,7 @@ async function flowBakBatch(paths) {
       sets: planSets(item.plan),
     })));
     if (!chosen) {
-      $("status").textContent = "已取消";
+      markCancelled();
       return;
     }
     for (let index = 0; index < multi.length; index++) {
@@ -959,7 +1000,7 @@ async function flowBakBatch(paths) {
       `${existing.join("\n")}\n\n` +
       "继续会用备份覆盖它们，原有数据无法恢复。\n确定全部覆盖吗？选择「取消」则不还原任何数据库。"
     )) {
-      $("status").textContent = "已取消";
+      markCancelled();
       return;
     }
   }
@@ -978,7 +1019,7 @@ async function flowBakBatch(paths) {
     `将通过 ${servers.join("、")} 还原 ${ready.length} 个备份，共 ${dbTotal} 个数据库：\n\n` +
     `${detail}\n\n确定要还原吗？`
   )) {
-    $("status").textContent = "已取消";
+    markCancelled();
     return;
   }
   let okCount = 0;
@@ -1049,7 +1090,7 @@ async function flowDumpBatch(paths) {
       lines.push(`未选择直接还原。手动还原可执行（目标库需先建好）：\n\npg_restore -h ${host} -p ${port} -U ${user} -d <目标库> --no-owner --no-privileges "${item.path}"`);
     });
     flush();
-    $("status").textContent = "已取消";
+    markCancelled();
     alert("未选择直接还原。如需直接还原，重新执行并在提示中选择「确定」。");
     return;
   }
@@ -1098,9 +1139,9 @@ async function flowDumpBatch(paths) {
     if (!confirm(
       `以下 ${existing.length} 个目标库在服务器上已存在：\n\n` +
       `${existing.join("\n")}\n\n` +
-      "继续会先删除这些已有的库，再用备份重新还原，原有数据无法恢复。\n确定全部覆盖吗？选择「取消」则不还原任何数据库。"
+      "继续会覆盖这些已有的库：先把备份还原成临时库，核对成功后再替换旧库；替换完成后原有数据无法恢复。\n确定全部覆盖吗？选择「取消」则不还原任何数据库。"
     )) {
-      $("status").textContent = "已取消";
+      markCancelled();
       return;
     }
   }
@@ -1112,7 +1153,7 @@ async function flowDumpBatch(paths) {
     `将连接 ${first.host}:${first.port}（PostgreSQL ${first.server_version || "未知"}），用户 ${first.user}。\n\n` +
     `将创建或覆盖以下 ${ready.length} 个数据库：\n\n${detail}\n\n确定要还原吗？`
   )) {
-    $("status").textContent = "已取消";
+    markCancelled();
     return;
   }
   let okCount = 0;
@@ -1125,7 +1166,7 @@ async function flowDumpBatch(paths) {
       const outcome = await pgRestoreCall(item.path, item.dbName, Boolean(item.plan.exists), true);
       okCount++;
       if (outcome.recorded) recorded = true;
-      lines.push(`✓ ${item.name}：数据库 ${outcome.database} 已还原`);
+      lines.push(`✓ ${item.name}：数据库 ${outcome.database} 已还原${outcome.verified === false ? "（pg_restore 已结束，但结果没有核对完，详见日志）" : ""}`);
     } catch (error) {
       failCount++;
       lines.push(`✗ ${item.name}：${errorText(error)}`);
